@@ -5,14 +5,14 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen.svg)
 
-A worker-pool [MCP](https://modelcontextprotocol.io) server for Claude Code. Claude stays the
-orchestrator (planning, decisions, review); mechanical work such as bulk summaries,
-translation, classification and log scanning goes to cheap or free API models
-(Groq, Gemini, OpenRouter).
+**Cut Claude Code's token use by ~90%** by handing grunt work (bulk summaries, code scans,
+translation, log triage) to free or cheap models on Groq, Gemini and OpenRouter. Claude stays
+the orchestrator (planning, decisions, review); ai-workers is an
+[MCP](https://modelcontextprotocol.io) server that runs the mechanical jobs on a worker pool.
 
 The main trick is **file feeding**: Claude passes only paths, the server reads the files and
-returns only the worker's answer, so file contents never enter Claude's context. In measured
-runs this cut Claude-side tokens by **~90-99%** ([details](#measured-token-savings)).
+returns only the worker's answer, so file contents never enter Claude's context. Measured on
+three task shapes: **~90-99% fewer Claude-side tokens** ([details](#measured-token-savings)).
 
 - **No dependencies.** Server, CLI and dashboard use the Python standard library only.
 - **Resilient.** Same-provider model pool, then fallback across providers, a token-bucket
@@ -29,6 +29,7 @@ runs this cut Claude-side tokens by **~90-99%** ([details](#measured-token-savin
 
 ## Contents
 
+- [How it compares](#how-it-compares)
 - [Quick start](#quick-start)
 - [How it works](#how-it-works)
 - [File feeding](#file-feeding)
@@ -40,7 +41,19 @@ runs this cut Claude-side tokens by **~90-99%** ([details](#measured-token-savin
 - [Resilience and provider notes](#resilience-and-provider-notes)
 - [Project layout](#project-layout)
 - [Development](#development)
-- [Changelog](#changelog)
+- [Changelog](CHANGELOG.md)
+
+## How it compares
+
+- **Second-opinion servers** (e.g. zen-mcp-server / PAL) call a *stronger* model to review or
+  debate Claude's work. ai-workers goes the other way: it gives *cheaper* models the work that
+  does not need Claude, to save tokens and quota.
+- **Pasting into a cheaper model yourself** still costs Claude the tokens to read the files
+  first. Here Claude only ever sees paths and the worker's answer.
+- **Free tiers first.** Routing tries a pool of free Groq models, then falls back across
+  providers, and tracks each provider's remaining quota so bulk jobs do not drift onto paid
+  models.
+- **Nothing to install** beyond Python 3.10: no pip packages, no Node, no Docker.
 
 ## Quick start
 
@@ -357,45 +370,9 @@ Gemini model goes past its free-tier limits.
 
 ## Resilience and provider notes
 
-- 429, 5xx and timeouts are retried up to 4 times, honouring `Retry-After` and otherwise
-  backing off exponentially. Errors that OpenRouter returns inside an HTTP 200 body count as
-  failures.
-- When a role's provider fails (missing key, input too large, error), the job falls back to the
-  other providers. In a `fanout`, one failing job never affects the others.
-- Groq's per-model token bucket is tracked in the server and synced from the
-  `x-ratelimit-remaining-tokens` headers. A request waits up to 30 s for free capacity (it also
-  parses "try again in Xs" from 429 bodies); if the bucket will not refill in time the job moves
-  to the next model or provider instead of hitting 429 and falling back to paid Gemini.
-  `fanout` runs 6 jobs at a time by default (max 12). Measured: a fanout over 9 source files
-  went from 103 s to 24 s after the limiter was rewritten.
-- Cooldowns (circuit breaker): a model that returns a daily limit, a long `Retry-After` or
-  `model_not_found` is skipped until the cooldown ends. Cooldowns and the learned
-  characters-per-token ratios (per provider/model and script class, ASCII or international) are
-  persisted in `~/.config/ai-workers/state.json`.
-- HTTP connections are kept alive and pooled (a small Groq call dropped from ~0.32 s to ~0.16 s).
-  Set `AI_WORKERS_NO_KEEPALIVE=1` to disable it.
-- Mechanical roles (`classifier`, `translator`, `extractor`) and `summarizer` ask Groq's gpt-oss
-  models for `reasoning_effort: low`, which cut reasoning tokens by ~60% in tests without hurting
-  the answer (for `summarizer`: -22% output tokens, -30% latency).
-- Gemini 3.x flash models think by default and bill the hidden thinking tokens. Measured on a
-  10K-token input with `max_tokens` 4096: default 19.6 s with ~3,900 thinking tokens (the answer
-  was truncated), `reasoning_effort: low` 18.0 s, `none`/`minimal` 2.3 s with no thinking
-  (`none` is rejected by flash-lite, `minimal` works everywhere). So `translator`, `classifier` and
-  `extractor` send `minimal` to Gemini (and `low` to Groq) and `coder` sends `low`. `summarizer`,
-  `researcher` and `reviewer` keep thinking: on a Turkish transcript `minimal` missed items the
-  default caught (5.8 s vs 18 s, +2.8K thinking tokens). Because Gemini's `max_tokens` includes
-  thinking (only actual usage is billed), auto `max_tokens` adds a 16K thinking allowance there.
-  A role's `reasoning_effort` may be a string (Groq only) or a `{provider: effort}` object. Thinking tokens
-  are recorded in the ledger and shown in the usage report.
-- Results larger than 60K characters (Claude Code rejects tool results above ~25K tokens) are
-  truncated; the full text is saved under `~/.config/ai-workers/results/` (newest 50 kept) and
-  the path is returned so it can be condensed by a worker.
-- Groq requires a `User-Agent` header; without it Cloudflare answers HTTP 403 (error 1010).
-- Reasoning models spend tokens on thinking: with `max_tokens` below ~512 the answer can be
-  empty, and ai-workers reports that as a warning. Truncated answers are flagged as well.
-- Free-tier model names change often (e.g. OpenRouter's `openai/gpt-oss-*:free` disappeared,
-  `gemini-2.5-flash-lite` is closed to new accounts). Check the live list with `models` rather
-  than guessing.
+Retries with backoff, fallback across providers, a Groq token-bucket limiter, cooldowns for
+exhausted models, keep-alive connections and per-role reasoning effort. Measurements and
+provider quirks: [docs/resilience.md](docs/resilience.md).
 
 ## Project layout
 
@@ -442,41 +419,6 @@ printf '%s\n' \
 
 Contributions are welcome. Please keep the project dependency-free and add a test for any
 behavior change.
-
-## Changelog
-
-### 1.6.2
-
-- `NONE` answers pass `extractor` JSON validation (plain or fenced) instead of walking the whole fallback chain; `drop_none` also omits fenced `NONE` (measured: the 8-file scan returned 804 instead of 1,357 chars, no fallback for NONE jobs).
-- A worker echoing the `### FILE: <name>` input header as its first line is stripped (affected `output_file` translations).
-- Themes: Mission Control trajectory schematic no longer overlaps with 4+ stations, top bar wraps on narrow windows, console font for warning strips, telemetry rows start under the header, call title shows the call id; Synthwave flow diagram groups attempts per provider/model with ok/failed/skipped counts, full token KPI, 2-column KPIs on narrow windows; Modern attempts KPI with a sub-line; the efficiency line hides the cache part when there were no cache hits.
-- Token savings re-measured on three task shapes (summary ~90%, scan ~99%, translation ~92%).
-
-### 1.6.1
-
-- `ai-workers doctor --live` probes every model the config can route to with the exact parameters roles send (`--no-openrouter` to save quota).
-- Per-provider `reasoning_effort` (`{provider: effort}`); light roles (translator, classifier, extractor) send `minimal` to Gemini (19.6 s to 2.3 s, no hidden thinking tokens).
-- Thinking tokens recorded in the ledger and the usage report (counted in Gemini tpm accounting).
-- `extractor` JSON validation, flash-lite fallback for light roles, UI efficiency panel, `reduce` uses auto `max_tokens`.
-- Gemini thinking allowance in auto `max_tokens`; `summarizer` keeps Gemini thinking (quality, measured).
-- Until a chars-per-token ratio is learned for a provider and script class, inputs up to 20% over the estimated limit are tried anyway (a rejected request is free and teaches the ratio); ratios are no longer learned from prompts under 2000 chars (template overhead skewed them).
-- Fallback headers group same-provider errors (`groq (3 models): input too large: ~8321 tokens`).
-- Modern theme overview scrolls again.
-- fanout `drop_none` (CLI `--drop-none`): scan mode, jobs answering NONE are omitted (measured: 20-file scan returned 317 instead of 2802 chars); small file items can be packed.
-
-### 1.6.0
-
-- Routing: role model, then same-provider pool (Groq gpt-oss-120b, qwen3.8-27b, gpt-oss-20b), then other providers.
-- Automatic `max_tokens` per role (`max_tokens`, `min_tokens`, `out_ratio`).
-- Token-bucket limiter synced from rate-limit headers; waits up to 30 s, else next provider.
-- Cooldowns and learned chars-per-token ratios persisted in `state.json`.
-- 7-day result cache (`no_cache` to skip); cache hits counted in the usage report.
-- `output_file` / `output_dir` / `overwrite`: write results to disk, return path + preview.
-- `fanout` `reduce` / `reduce_role`: map-reduce into one answer.
-- `fanout` packing of short classifier/extractor/translator items (up to 20 per request).
-- Keep-alive HTTP pool (`AI_WORKERS_NO_KEEPALIVE=1` disables it); default fanout concurrency 6.
-- CLI: `run -o/--no-cache`, `fanout --output-dir/--reduce/--no-cache`, `--max-tokens` auto.
-- `summarizer` uses `reasoning_effort: low`; usage report gains per-model Groq buckets and an Efficiency section.
 
 ## License
 
