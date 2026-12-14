@@ -8,19 +8,21 @@ Endpoints
   GET /ui/<file>            UI assets (scripts, stylesheets)
   GET /api/health           liveness probe
   GET /api/usage            remaining-quota snapshot
+  GET /api/code_tasks       recent code_task.py (ai-code) run summaries
   GET /api/activity         recent calls (summaries) + currently running count
   GET /api/activity/<id>    one call as a tree: call -> jobs -> attempts, with notes
   GET /api/blob/<sha1>      full payload (prompt, file contents, response)
-  GET /api/stream           Server-Sent Events: "activity" whenever new events arrive
+  GET /api/stream           Server-Sent Events: "activity" and "code_tasks" updates
 
 The activity log holds prompts and file contents, so requests must carry a loopback Host
 header (blocks DNS rebinding) and no CORS headers are ever sent (blocks cross-origin reads).
 """
-import argparse, json, os, re, sys, threading, time
+import argparse, datetime, json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import activity
+import code_task
 import usage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +34,58 @@ VERSION = "1.6.2"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
+def _parse_iso_ts(val):
+    if not isinstance(val, str) or not val:
+        return 0.0
+    try:
+        s = val[:-1] + "+00:00" if val.endswith("Z") else val
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def list_code_tasks(limit=20, directory=None):
+    """Return newest-first code_task summary dicts from state dir. Missing dir -> []."""
+    d = directory if directory is not None else code_task.state_log_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    items = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(d, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                obj = json.load(f)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        items.append((_parse_iso_ts(obj.get("ts")), name, obj))
+    items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [x[2] for x in items[:limit]]
+
+
+def _code_tasks_sig():
+    d = code_task.state_log_dir()
+    try:
+        out = []
+        for name in os.listdir(d):
+            if not name.endswith(".json"):
+                continue
+            try:
+                st = os.stat(os.path.join(d, name))
+                out.append((name, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        out.sort()
+        return tuple(out)
+    except OSError:
+        return ()
+
+
 class Activity:
     """One shared reader, refreshed by a background thread; SSE clients wait on `cond`."""
 
@@ -39,15 +93,27 @@ class Activity:
         self.reader = activity.Reader()
         self.cond = threading.Condition()
         self.reader.refresh()
+        self.ct_sig = _code_tasks_sig()
+        self.ct_version = 0
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
         while True:
             time.sleep(0.4)
+            changed = False
             try:
-                changed = self.reader.refresh()
+                if self.reader.refresh():
+                    changed = True
             except Exception:
-                continue
+                pass
+            try:
+                sig = _code_tasks_sig()
+                if sig != self.ct_sig:
+                    self.ct_sig = sig
+                    self.ct_version += 1
+                    changed = True
+            except Exception:
+                pass
             if changed:
                 with self.cond:
                     self.cond.notify_all()
@@ -121,6 +187,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(usage.snapshot())
                 except Exception as e:
                     return self._json({"error": f"{type(e).__name__}: {e}"})
+            if path == "/api/code_tasks":
+                try:
+                    limit = max(1, min(int(query.get("limit", 20)), 500))
+                except ValueError:
+                    limit = 20
+                return self._json(list_code_tasks(limit=limit))
             if path == "/api/activity":
                 act = _activity()
                 limit = max(1, min(int(query.get("limit", 300)), 2000))
@@ -170,18 +242,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         seen = act.reader.version
-        self.wfile.write(f"event: hello\ndata: {json.dumps({'version': seen})}\n\n".encode())
+        seen_ct = act.ct_version
+        self.wfile.write(f"event: hello\ndata: {json.dumps({'version': seen, 'code_tasks_version': seen_ct})}\n\n".encode())
         self.wfile.flush()
         while True:
             with act.cond:
-                if act.reader.version == seen:
+                if act.reader.version == seen and act.ct_version == seen_ct:
                     act.cond.wait(timeout=15)
                 version = act.reader.version
+                ct_version = act.ct_version
+            sent = False
             if version != seen:
                 seen = version
                 msg = json.dumps({"version": version})
                 self.wfile.write(f"event: activity\ndata: {msg}\n\n".encode())
-            else:
+                sent = True
+            if ct_version != seen_ct:
+                seen_ct = ct_version
+                msg = json.dumps({"version": ct_version})
+                self.wfile.write(f"event: code_tasks\ndata: {msg}\n\n".encode())
+                sent = True
+            if not sent:
                 self.wfile.write(b": keep-alive\n\n")
             self.wfile.flush()
 

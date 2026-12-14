@@ -111,6 +111,23 @@ blocks `ping` or other calls.
 | translator | groq       | openai/gpt-oss-120b                    | translation                   |
 | classifier | groq       | openai/gpt-oss-20b                     | tagging, triage (fastest)     |
 | extractor  | groq       | openai/gpt-oss-120b                    | structured JSON extraction    |
+| consultant | antigravity | gemini-4-neon-high                    | senior second opinion, tradeoffs |
+
+### Antigravity provider and `consultant` role
+
+The `antigravity` provider invokes Google models through the locally installed Antigravity CLI
+(`agy`, signed in with a personal Google AI Pro account) as a subprocess rather than over HTTP.
+
+- **No API key:** available automatically whenever `agy` is found on `PATH`.
+- **Models:** defaults to `gemini-4-neon-high` (`light_model`: `gemini-4-hydrogen-medium`).
+- **Isolation & large prompts:** each call runs `agy -p ...` (read-only command allow-list, no file edits; not plan mode, which answers task-like prompts with a plan file) with `cwd` set to a
+  fresh empty temporary directory (removed afterwards). Prompts over ~100 KB are written to
+  `input.txt` inside that directory and read by the model instead of being passed on `argv`.
+- **Token counts & cooldowns:** input/output tokens are estimated with the standard helpers;
+  quota-exhausted and authentication errors put the model into the existing cooldown table.
+- **`consultant` role:** uses `antigravity` (`gemini-4-neon-high`, whole files, generous
+  `max_tokens`) and falls back to `gemini` (API) then `openrouter` if `agy` is missing or fails.
+  Existing roles are unchanged and do not fall back to `antigravity`.
 
 **Routing.** `providers.run` tries the role's model first, then the other models of the same
 provider (Groq pool: `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`), then the
@@ -307,6 +324,32 @@ ai-workers fanout summarizer "Summarize the file" -f '~/code/myapp/docs/*.md' -c
 `install.sh` installs `~/.local/bin/ai-workers`, a `systemd --user` service for the dashboard
 backend (started on login) and the `io.github.msozturktr.AiWorkers` desktop entry with its icon.
 
+### Delegating coding specs (`code_task.py`)
+
+`code_task.py` hands a markdown specification to an external coding agent (`agy` by default, or
+`opencode`) inside a target git repository and prints a compact summary (last 15 lines of
+output, `git diff --stat`, new untracked files, log path, and `agy usage` for `agy`) so an
+orchestrator can review the result with `git diff`.
+
+```bash
+./code_task.py --dir ~/code/myapp --spec /tmp/spec.md \
+  [--backend agy|opencode] [--model M] [--allow CMD ...] \
+  [--timeout SEC] [--private|--public] [--allow-no-git]
+```
+
+- **Safety checks:** refuses non-git directories (unless `--allow-no-git`), warns if the tree is
+  dirty before the run, refuses dangerous `--allow` commands (`git`, `rm`, `curl`, `wget`,
+  `sudo`, `ssh`, `scp`), enforces privacy for paths listed in
+  `~/.config/ai-workers/private_paths` or `--private` (blocking `opencode` models containing
+  `contributor` or `:free`; `--public` overrides), and kills the agent process group on timeout
+  (default `1800` s).
+- **Allow-list (`agy`):** pre-allows read-only shell utilities plus auto-detected build/test
+  tools (`dotnet`, `godot-dotnet`, `npm`/`npx`/`node`, `python3`, `cargo`, `./gradlew`/`gradle`)
+  and any `--allow` entries; detects headless `jetski` permission errors (exit `3`).
+- **Logs & exit codes:** full output goes to
+  `~/.local/state/ai-workers/code_tasks/<UTC>-<project>.log`. Exit codes: `0` ok, `2` safety
+  refusal, `3` agent failure/permission denied, `4` timeout.
+
 ## Configuration
 
 Everything lives in `~/.config/ai-workers/`.
@@ -356,6 +399,7 @@ time, provider, model, role, tokens, error), `ratelimit.json` (latest Groq rate-
 | groq       | live, exact        | `x-ratelimit-*` headers of every response |
 | openrouter | live, exact        | `/api/v1/key` → `free_model_daily_requests` |
 | gemini     | local count, per model | no quota headers; limits from `config.json` |
+| antigravity | live, exact       | `agy usage` → remaining % and reset time per model group |
 | claude     | live, exact        | `claude -p /usage` → session and weekly remaining % |
 
 Claude's percentages are parsed from `claude -p /usage` and cached for 120 s; a background
@@ -386,6 +430,7 @@ usage.py       remaining-quota snapshot for every provider and Claude
 dashboard.py   local HTTP backend: UI, quota and activity APIs, live event stream
 app.py         desktop window (GTK 3 + WebKitGTK)
 cli.py         `ai-workers` command
+code_task.py   hand a coding spec to an external coding agent (agy / opencode) safely
 install.sh     CLI, systemd user service, desktop entry and icons
 ui/            the UI: core.js (state, data, actions), i18n.js (EN/TR), one view + stylesheet per theme
 tests/         unit and protocol tests

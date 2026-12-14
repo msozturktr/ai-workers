@@ -224,7 +224,11 @@ def cmd_models(a):
 def cmd_roles(a):
     roles = P.load_roles()
     for name, spec in roles.items():
-        print(f"{name:12s} {spec['provider']}/{spec['model']}")
+        if spec.get("panel"):
+            mems = ", ".join(f"{m['provider']}/{m.get('model') or '?'}" for m in spec["panel"])
+            print(f"{name:12s} panel [{mems}]")
+        else:
+            print(f"{name:12s} {spec['provider']}/{spec['model']}")
         if a.verbose:
             print(f"             {spec.get('system', '')[:150]}")
     return 0
@@ -269,15 +273,28 @@ def live_targets(roles=None):
             out.append((prov, model, eff))
 
     for spec in roles.values():
+        eff = spec.get("reasoning_effort")
+        if spec.get("panel"):
+            for mem in spec["panel"]:
+                mp = mem["provider"]
+                mm = mem.get("model") or (P.PROVIDERS.get(mp) or {}).get("default_model")
+                add(mp, mm, eff)
+            fm = spec.get("fallback_models") or {}
+            fb_order = spec.get("fallback_order") or P.FALLBACK_ORDER
+            for q in fb_order:
+                add(q, fm.get(q) or P.PROVIDERS[q]["default_model"], eff)
+            continue
         prov = spec["provider"]
         pcfg = P.PROVIDERS.get(prov) or {}
-        eff = spec.get("reasoning_effort")
         prim = spec.get("model") or pcfg.get("default_model")
         add(prov, prim, eff)
+        fm = spec.get("fallback_models") or {}
+        if fm.get(prov):
+            add(prov, fm[prov], eff)
         for m in spec.get("pool") or pcfg.get("pool") or []:
             add(prov, m, eff)
-        fm = spec.get("fallback_models") or {}
-        for q in P.FALLBACK_ORDER:
+        fb_order = spec.get("fallback_order") or P.FALLBACK_ORDER
+        for q in fb_order:
             if q != prov:
                 add(q, fm.get(q) or P.PROVIDERS[q]["default_model"], eff)
     return out
@@ -314,7 +331,7 @@ def doctor_live(no_openrouter=False):
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for i, (prov, model, eff) in enumerate(targets):
             if prov not in have:
-                rows[i] = ("SKIP   ", "no key")
+                rows[i] = ("SKIP   ", "cli not found" if (P.PROVIDERS.get(prov) or {}).get("cli") else "no key")
                 continue
             cool = P._cooling(prov, model)
             if cool:
@@ -356,7 +373,8 @@ def cmd_doctor(a):
     have = P.available_providers()
     for p in P.PROVIDERS:
         mark = "OK     " if p in have else "MISSING"
-        print(f"[{mark}] key: {p}")
+        kind = "cli" if P.PROVIDERS[p].get("cli") else "key"
+        print(f"[{mark}] {kind}: {p}")
     if not have:
         ok = False
         print(f"       -> add key to {P.ENV_FILE} file")

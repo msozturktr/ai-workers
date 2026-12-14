@@ -1,7 +1,7 @@
 /* Mission Control theme: 1969 Apollo MOCR console (Stitch designs, wired to live data). */
 (() => {
 'use strict';
-const { t, n, esc, kfmt, dfmt, nowS } = AW;
+const { t, tp, n, esc, kfmt, dfmt, nowS, usd } = AW;
 const S = AW.state;
 const U = s => AW.upper(s);                       // translated labels: locale-aware upper case
 const UD = s => String(s ?? '').toUpperCase();     // user data / technical text: plain upper case
@@ -25,6 +25,8 @@ const ICON = {
 /* status helpers */
 const TAG = { ok: ['[OK]', 'text-green'], running: ['[RUN]', 'text-amber blink'], error: ['[FAIL]', 'text-red'],
               partial: ['[PART]', 'text-amber'], warning: ['[WARN]', 'text-amber'], abandoned: ['[ABRT]', 'text-red'], skipped: ['[SKIP]', 'text-dim'] };
+const PROV_LAMP = { groq: 'a', gemini: 'g', openrouter: 'o', antigravity: 'c' };
+const PROV_TXT = { groq: 'text-amber', gemini: 'text-green', openrouter: 'text-orange', antigravity: 'text-cyan' };
 const callWord = st => U(t({ ok: 'mc_nominal', running: 'mc_running', error: 'mc_fail', partial: 'mc_partial', warning: 'mc_caution', abandoned: 'mc_abort', skipped: 'mc_skipped' }[st] || 'mc_nominal'));
 const pctState = pct => pct === null || pct === undefined ? { cls: 'st-dim', lamp: '', word: '—' }
   : pct > 50 ? { cls: 'st-green', lamp: 'g', word: U(t('mc_nominal')) } : pct > 20 ? { cls: 'st-amber', lamp: 'a', word: U(t('mc_caution')) }
@@ -83,7 +85,43 @@ function dial(pct) {
     <circle cx="50" cy="50" r="5" fill="#363b42" stroke="#68717d" stroke-width="1"/><circle cx="50" cy="50" r="2" fill="#111417"/></svg>`;
 }
 
+function agStationCard(x) {
+  const lamp = !x.available ? '' : x.ok ? 'c' : 'r pulse';
+  const word = !x.available ? U(t('mc_cli_offline')) : x.ok ? U(t('mc_nominal')) : U(t('mc_cli_error'));
+  const wordCls = !x.available ? 'st-dim' : x.ok ? 'text-cyan' : 'st-red';
+  let body = '';
+  if (x.ok && x.bars.length) {
+    body = `<div class="ag-bars">${x.bars.map(b => {
+      const on = b.pct === null ? 0 : Math.round(b.pct / 10);
+      const segCls = b.pct === null ? '' : b.pct <= 20 ? 'on low' : b.pct <= 50 ? 'on warn' : 'on';
+      const valCls = b.pct === null ? 'text-dim' : b.pct <= 20 ? 'text-red' : b.pct <= 50 ? 'text-amber' : 'text-cyan';
+      return `<div class="crt-glass ag-bar">
+        <div class="top"><span class="glow-a">${esc(UD(b.label))}</span><b class="${valCls}">${b.pct === null ? '—' : Math.round(b.pct) + '%'}</b></div>
+        <div class="segs">${Array.from({ length: 10 }, (_, i) => `<i class="${i < on ? segCls : ''}"></i>`).join('')}</div>
+        <div class="sub"><span title="${esc(b.resetsAbs || '')}">${esc(b.resets ? U(t('mc_reset', { t: b.resets })) : '—')}</span><span>${b.used !== null ? esc(U(t('pct_used', { p: b.used }))) : ''}</span></div>
+      </div>`;
+    }).join('')}</div>`;
+  } else if (!x.available) {
+    body = `<div class="crt-glass" style="padding:12px"><div class="a text-dim">${esc(U(t('ag_unavailable')))}</div><div class="b">${esc(U(t('ag_sub')))}</div></div>`;
+  } else {
+    body = `<div class="caution-strip" style="margin:6px 0"><span class="lamp dot red"></span><span>${esc(x.error ? t('ag_error', { e: x.error }) : t('ag_no_data'))}</span></div>`;
+  }
+  return `<div class="station ag-station">
+    <div class="ag-hdr">
+      <div class="dymo ov" style="margin:0;width:auto">${esc(U(t('mc_station', { p: '' })) + 'ANTIGRAVITY')}</div>
+      <div style="display:flex;align-items:center;gap:6px"><span class="mc-badge cli">${esc(U(t('badge_cli')))}</span>
+        ${lamp ? `<span class="dotlamp ${lamp}"></span>` : ''}<span class="lbl-sm ${wordCls}">${esc(word)}</span></div>
+    </div>
+    ${body}
+    <div class="crt-glass" style="margin-top:4px;padding:4px 8px;display:flex;justify-content:space-between;font-size:10px">
+      <span class="text-cyan" style="position:relative;z-index:21">${esc(UD(t('ag_sub')))}</span>
+      <span class="b">${esc(x.available ? U(t('req_today', { n: x.requests })) : U(t('cli_not_found')))}</span>
+    </div>
+  </div>`;
+}
+
 function stationCard(m) {
+  if (m.kind === 'antigravity') return agStationCard(m);
   const unit = { req_day: t('mc_req_day'), tok_min: t('mc_tok_min'), req_min: t('mc_req_min') }[m.unit] || '';
   let name, a, b, pct = m.pct;
   if (m.kind === 'model') { name = `${U(t('mc_station', { p: '' }))}${UD(m.provider)} · ${m.short}`; a = `${m.remaining} / ${m.limit} ${U(unit)}`;
@@ -94,11 +132,102 @@ function stationCard(m) {
   else if (m.kind === 'nokey') { name = `${U(t('mc_station', { p: '' }))}${UD(m.provider)}`; a = U(t('mc_no_key')); b = U(t('unconfigured')); pct = null; }
   else { name = `${U(t('mc_station', { p: '' }))}${UD(m.provider)}`; a = U(t('requests_n', { n: m.requests })); b = U(t('mc_unlimited')); pct = null; }
   const st = pctState(pct);
+  const badge = m.auth ? `<span class="mc-badge">${esc(U(t('badge_key')))}</span>` : '';
   return `<div class="station">
     <div class="dymo ov" title="${esc(name)}">${esc(name)}</div>
-    <div class="state">${st.lamp ? `<span class="dotlamp ${st.lamp}${st.lamp !== 'g' ? ' pulse' : ''}"></span>` : ''}<span class="lbl-sm ${st.cls}">${esc(st.word)}</span></div>
+    <div class="state">${badge}${st.lamp ? `<span class="dotlamp ${st.lamp}${st.lamp !== 'g' ? ' pulse' : ''}"></span>` : ''}<span class="lbl-sm ${st.cls}">${esc(st.word)}</span></div>
     ${dial(pct)}
     <div class="crt-glass"><div class="a glow-a">${esc(a)}</div><div class="b">${esc(b)}</div></div></div>`;
+}
+
+function fallbackStripHTML(chain) {
+  if (!chain || !chain.length) return '';
+  return `<div class="mc-fb"><span class="lbl-sm" style="color:var(--ov-on-var)">${esc(U(t('fallback_order')))} //</span>`
+    + chain.map(x => `<span class="mc-fb-step${x.ready ? '' : ' off'}"><span class="dotlamp ${PROV_LAMP[x.provider] || 'a'}"></span><span class="${PROV_TXT[x.provider] || 'text-amber'}">${esc(UD(x.provider))}</span></span>`)
+      .join('<span class="text-dim" style="font-family:var(--f-crt)">→</span>')
+    + '</div>';
+}
+
+function paidBayHTML(m) {
+  const p = m && m.paid;
+  if (!p) return '';
+  const lamp = p.level === 'cap' ? 'r pulse' : p.level === 'warn' ? 'a pulse' : 'g';
+  const stCls = p.level === 'cap' ? 'st-red' : p.level === 'warn' ? 'st-amber' : 'st-green';
+  const stTxt = p.level === 'cap' ? U(t('paid_cap')) : p.level === 'warn' ? U(t('paid_warn')) : U(t('paid_ok'));
+  const onSegs = Math.round(p.dayPct / 5);
+  const segCls = p.dayLevel === 'cap' ? 'on low' : p.dayLevel === 'warn' ? 'on warn' : 'on';
+  const valCls = p.dayLevel === 'cap' ? 'text-red' : p.dayLevel === 'warn' ? 'text-amber' : 'text-green';
+  const mCls = p.monthLevel === 'cap' ? 'text-red' : p.monthLevel === 'warn' ? 'text-amber' : 'glow-a';
+  const models = p.topModels.length
+    ? p.topModels.map(x => `<span class="mc-paid-chip" title="${esc(x.model)}">${esc(x.short)} <b class="glow-a">${esc(usd(x.usd))}</b></span>`).join('')
+    : `<span class="text-dim">${esc(U(t('paid_no_spend')))}</span>`;
+  return `<section class="bay col-12 mc-paid">${SCREWS4SM}
+    <div class="bay-hdr"><div class="plate ov">${esc(U(t('mc_paid_hdr')))}</div>
+      <div style="display:flex;align-items:center;gap:8px"><span class="dymo ov">${esc(U(tp('paid_calls', p.callsToday)))}</span>
+        <span class="dotlamp ${lamp}"></span><span class="lbl-sm ${stCls}">${esc(stTxt)}</span></div></div>
+    <div class="mc-paid-grid">
+      <div class="crt-glass mc-paid-bar">
+        <div class="top"><span class="glow-a">${esc(U(t('paid_today')))}</span>
+          <b class="${valCls}">${esc(usd(p.today))} / ${esc(usd(p.capDay))} (${p.dayPct.toFixed(0)}%)</b></div>
+        <div class="segs">${Array.from({ length: 20 }, (_, i) => `<i class="${i < onSegs ? segCls : ''}"></i>`).join('')}</div>
+      </div>
+      <div class="crt-glass mc-paid-cell"><div class="k">${esc(U(t('paid_month')))}</div>
+        <div class="v ${mCls}">${esc(usd(p.month))} <span class="text-dim">/ ${esc(usd(p.capMonth))}</span></div></div>
+      ${p.balance !== null ? `<div class="crt-glass mc-paid-cell"><div class="k">${esc(U(t('paid_balance')))}</div>
+        <div class="v text-cyan">${esc(usd(p.balance))}</div></div>` : ''}
+    </div>
+    <div class="crt-glass mc-paid-models"><span class="k">${esc(U(t('paid_top_models')))} //</span>${models}</div>
+  </section>`;
+}
+
+function rolesBayHTML(m) {
+  const roles = m.roles || [];
+  return `<section class="bay col-6">${SCREWS4SM}
+    <div class="bay-hdr"><div class="plate ov">${esc(U(t('mc_roles_hdr')))}</div><span class="dymo ov">${esc(U(t('roles_n', { n: roles.length })))}</span></div>
+    <div class="mc-roles">${roles.map(r => {
+      if (r.panel && r.panel.length) {
+        return `<div class="mc-role ag">
+          <div class="top"><span class="rn">${esc(r.name)}</span>
+            <span class="mc-badge cli">${esc(U(t('badge_parallel')))}</span></div>
+          <div class="mc-panel-mems">${r.panel.map(pm => `<div class="mc-pm" title="${esc((pm.provider || '') + '/' + (pm.model || ''))}">
+            <span class="rp ${PROV_TXT[pm.provider] || 'text-amber'}"><span class="dotlamp ${PROV_LAMP[pm.provider] || 'a'}"></span>${esc(pm.provider)}</span>
+            <span class="rm">${esc(pm.model || pm.label || '—')}</span></div>`).join('')}</div>
+          ${r.fallback_order ? `<div class="rfb">↳ ${esc(U(t('role_fallback', { r: r.fallback_order.join(' → ') })))}</div>` : ''}
+        </div>`;
+      }
+      return `<div class="mc-role${r.provider === 'antigravity' ? ' ag' : ''}">
+        <div class="top"><span class="rn">${esc(r.name)}</span>
+          <span class="rp ${PROV_TXT[r.provider] || 'text-amber'}"><span class="dotlamp ${PROV_LAMP[r.provider] || 'a'}"></span>${esc(r.provider)}</span></div>
+        <div class="rm" title="${esc(r.model || '')}">${esc(r.model || '—')}</div>
+        ${r.fallback_order ? `<div class="rfb">↳ ${esc(U(t('role_fallback', { r: r.fallback_order.join(' → ') })))}</div>` : ''}
+      </div>`;
+    }).join('')}</div>
+  </section>`;
+}
+
+function codeTasksBayHTML() {
+  const list = S.codeTasks || [];
+  const inner = !list.length
+    ? `<div class="mc-ct-empty">${esc(U(t('ct_empty')))}</div>`
+    : `<div class="mc-ct-row head"><div>${esc(U(t('ct_col_project')))}</div><div>${esc(U(t('ct_col_agent')))}</div>
+        <div class="r">${esc(U(t('ct_col_dur')))}</div><div>${esc(U(t('ct_col_status')))}</div><div class="r">${esc(U(t('ct_col_diff')))}</div></div>`
+      + list.map(r => {
+        const st = AW.ctStatus(r.status);
+        const stCls = st.cls === 'ok' ? 'text-green' : st.cls === 'warning' ? 'text-amber' : 'text-red';
+        const diff = AW.diffSummary(r.diff_stat, r.new_files);
+        const tsSec = AW.isoToSec(r.ts);
+        return `<div class="mc-ct-row">
+          <div class="glow-a" title="${esc((r.project_dir || r.project || '') + (tsSec ? ' · ' + AW.ago(tsSec) : ''))}">${esc(r.project || '—')}</div>
+          <div title="${esc((r.backend || '') + ' / ' + (r.model || ''))}"><span class="${r.backend === 'agy' ? 'text-cyan' : 'text-amber'}">${esc(r.backend || '—')}</span><span class="text-dim"> / ${esc(r.model || '—')}</span></div>
+          <div class="r text-amber">${r.duration_s ? esc(UD(dfmt(r.duration_s))) : '—'}</div>
+          <div class="${stCls}">[${esc(U(st.label))}]</div>
+          <div class="r text-dim" title="${esc(diff.full || '')}">${esc(diff.short || '—')}</div>
+        </div>`;
+      }).join('');
+  return `<section class="bay col-6">${SCREWS4SM}
+    <div class="bay-hdr"><div class="plate ov">${esc(U(t('mc_code_tasks_hdr')))}</div><span class="dymo ov">${esc(U(AW.tp('ct_runs_n', list.length)))}</span></div>
+    <div class="crt-glass mc-ct-crt">${inner}</div>
+  </section>`;
 }
 
 function overviewHTML() {
@@ -156,14 +285,18 @@ function overviewHTML() {
         </div>
       </div>
     </section>
+    ${paidBayHTML(m)}
     <section class="bay col-12">${SCREWS4SM}
       <div class="bay-hdr"><div class="plate ov">${esc(U(t('mc_stations_hdr')))}</div>
         <div style="display:flex;align-items:center;gap:8px"><span class="dymo ov">${esc(U(t('mc_bank', { n: stations.length })))}</span>
           <span class="lbl-sm" style="color:${m.notes.length ? 'var(--amber)' : 'var(--ov-tertiary)'}">${esc(U(t(m.notes.length ? 'mc_bus_bad' : 'mc_bus')))}</span></div></div>
+      ${fallbackStripHTML(m.fallbackOrder)}
       <div class="stations">${stations.map(stationCard).join('')}</div>
       ${m.notes.length ? `<div class="ov-notes">${m.notes.map(x => `<div class="caution-strip amber ov-note"><span class="lamp dot amber"></span><span>${esc(x)}</span></div>`).join('')}</div>` : ''}
       ${S.showTable ? tableHTML(m) : ''}
     </section>
+    ${rolesBayHTML(m)}
+    ${codeTasksBayHTML()}
     <section class="bay col-12 ctl-row">${SCREWS4SM}
       <div class="group"><div class="plate ov">${esc(U(t('mc_actuators')))}</div>
         <button class="sq-btn btn-unlit" data-act="refresh" title="${esc(t('refresh'))}">${ICON.refresh}<span>${esc(U(t('mc_refresh')))}</span></button>
@@ -179,13 +312,15 @@ function overviewHTML() {
 }
 
 function tableHTML(m) {
+  const ag = m.antigravity;
   const rows = m.workers.map(w => {
     const rq = (w.quota && w.quota.requests) || {};
-    return `<tr><td>${esc(UD(w.provider))}</td><td>${esc(U(w.ready ? t('ready') : t('no_key')))}</td><td>${n(w.today_requests)}</td>
+    const stTxt = w.ready ? t('ready') : (w.auth === 'cli' || w.provider === 'antigravity') ? t('cli_not_found') : t('no_key');
+    return `<tr><td>${esc(UD(w.provider))}</td><td>${esc(U(stTxt))}</td><td>${n(w.today_requests)}</td>
       <td>${n(w.today_tokens_in)}</td><td>${n(w.today_tokens_out)}</td><td>${n(rq.remaining)}</td><td>${n(rq.limit)}</td></tr>`
       + (w.models || []).map(md => { const dq = (md.quota || {}).day_requests || {};
         return `<tr><td>&nbsp;&nbsp;↳ ${esc(md.model)}</td><td>${esc(U(t('local_counter')))}</td><td>${n(md.requests_today)}</td><td colspan="2">${n(md.tokens_today)}</td><td>${n(dq.remaining)}</td><td>${n(dq.limit)}</td></tr>`; }).join('');
-  }).join('');
+  }).join('') + (ag && ag.ok ? ag.bars.map(b => `<tr><td>ANTIGRAVITY · ${esc(UD(b.label))}</td><td>${esc(U(t('badge_cli')))}</td><td>—</td><td>—</td><td>—</td><td>${b.pct === null ? '—' : b.pct + '%'}</td><td>100%</td></tr>`).join('') : '');
   return `<div class="crt-glass" style="margin-top:12px;padding:8px"><table class="ov-table glow-a"><thead><tr>
     <th>${esc(U(t('th_provider')))}</th><th>${esc(U(t('th_status')))}</th><th>${esc(U(t('th_requests')))}</th><th>${esc(U(t('th_in')))}</th>
     <th>${esc(U(t('th_out')))}</th><th>${esc(U(t('th_remaining')))}</th><th>${esc(U(t('th_limit')))}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -252,7 +387,7 @@ function trajectorySVG(d) {
   let paths = `<path d="M 80 70 L 250 70" fill="none" stroke="${st.length || d.status === 'ok' ? G : A}" stroke-width="2.5" filter="url(#mc-glow-g)"/><polygon points="248,67 256,70 248,73" fill="${G}"/>`;
   let nodes = '';
   st.forEach((g, i) => {
-    const y = ys[i], c = col(g.status), dashed = g.status === 'skipped' || g.status === 'running';
+    const y = ys[i], c = g.provider === 'antigravity' && g.status === 'ok' ? '#56d4dd' : col(g.status), dashed = g.status === 'skipped' || g.status === 'running';
     paths += `<path d="M 290 70 C 330 70, 350 ${y}, 420 ${y}" fill="none" stroke="${c}" stroke-width="${dashed ? 1.8 : 2.5}"${dashed ? ' stroke-dasharray="4 4"' : ' filter="url(#mc-glow-g)"'}/>`;
     if (!dashed) paths += `<polygon points="418,${y - 3} 426,${y} 418,${y + 3}" fill="${c}"/>`;
     if (g.status === 'ok') paths += `<path d="M 580 ${y} C 650 ${y}, 660 70, 712 70" fill="none" stroke="${G}" stroke-width="2.5" filter="url(#mc-glow-g)"/><polygon points="710,67 718,70 710,73" fill="${G}"/>`;
@@ -447,7 +582,7 @@ function render(what) {
   swap('.mc-top', topHTML());
   swap('.bottom-strip', footHTML());
   if (S.tab === 'overview') {
-    if (what === 'usage' || what === 'calls' || what === 'live') {
+    if (what === 'usage' || what === 'calls' || what === 'live' || what === 'code_tasks') {
       const sc = $('[data-role="scroll"]'), y = sc.scrollTop;
       $('[data-role="page"]').innerHTML = overviewHTML();
       sc.scrollTop = y;

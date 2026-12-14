@@ -11,6 +11,7 @@ ORIG_ENV = dict(os.environ)  # for opt-in live tests
 KEY_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
 
 os.environ["HOME"] = HOME
+os.environ["AI_WORKERS_NO_CLI"] = "1"  # never spawn the real agy; antigravity tests opt back in
 for k in KEY_VARS:
     os.environ.pop(k, None)
 if ROOT not in sys.path:

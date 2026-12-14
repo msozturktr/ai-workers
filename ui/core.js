@@ -47,6 +47,12 @@ AW.effText = e => e ? {
   share: t('eff_free_share', { pct: e.free_pct, free: e.free, jobs: e.jobs }),
   cache: e.cache_hits ? t('eff_cache', { n: e.cache_hits, tok: AW.kfmt(e.tokens_saved || 0) }) : null } : null;
 AW.kfmt = v => v == null ? '—' : v >= 1e6 ? (v / 1e6).toFixed(1) + 'M' : v >= 1e3 ? (v / 1e3).toFixed(1) + 'K' : String(v);
+AW.usd = v => {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  const x = Number(v);
+  if (x === 0 || Math.abs(x) >= 0.01) return '$' + x.toFixed(2);
+  return '$' + x.toFixed(4);
+};
 const dfmt = AW.dfmt = s => s == null ? '—' : s < 1 ? Math.round(s * 1000) + ' ms'
   : s < 60 ? s.toFixed(1) + ' s' : Math.floor(s / 60) + 'm ' + String(Math.round(s % 60)).padStart(2, '0') + 's';
 AW.tfmt = ts => new Date(ts * 1000).toLocaleTimeString(AW.locale(), { hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23' });
@@ -60,6 +66,69 @@ AW.ago = ts => {
   return s < 5 ? t('just_now') : s < 60 ? t('s_ago', { n: Math.floor(s) }) : s < 3600 ? t('m_ago', { n: Math.floor(s / 60) })
     : s < 86400 ? t('h_ago', { n: Math.floor(s / 3600) }) : t('d_ago', { n: Math.floor(s / 86400) });
 };
+AW.relReset = str => {
+  if (!str) return null;
+  const s = String(str).trim();
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const ms = Date.parse(s);
+    if (!Number.isNaN(ms)) {
+      const diff = Math.round((ms - Date.now()) / 1000);
+      if (diff <= 0) return t('reset_now');
+      if (diff < 60) return t('in_s', { n: diff });
+      if (diff < 3600) return t('in_m', { n: Math.max(1, Math.round(diff / 60)) });
+      if (diff < 86400) {
+        const h = Math.floor(diff / 3600), m = Math.floor((diff % 3600) / 60);
+        return m > 0 ? t('in_hm', { h, m }) : t('in_h', { h });
+      }
+      const d = Math.floor(diff / 86400), h = Math.floor((diff % 86400) / 3600);
+      return h > 0 ? t('in_dh', { d, h }) : t('in_d', { d });
+    }
+  }
+  return AW.bx(s);
+};
+AW.absReset = str => {
+  if (!str) return '';
+  const s = String(str).trim();
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const ms = Date.parse(s);
+    if (!Number.isNaN(ms)) return new Date(ms).toLocaleString(AW.locale());
+  }
+  return s;
+};
+AW.isoToSec = str => {
+  if (!str) return null;
+  const ms = Date.parse(String(str));
+  return Number.isNaN(ms) ? null : ms / 1000;
+};
+AW.ctStatus = st => {
+  const k = String(st || 'agent_error');
+  const cls = k === 'ok' ? 'ok' : (k === 'refused' || k === 'permission') ? 'warning' : 'error';
+  const lbl = t('ct_st_' + k);
+  return { key: k, cls, label: lbl === 'ct_st_' + k ? k : lbl };
+};
+AW.diffSummary = (diffStat, newFiles) => {
+  const lines = String(diffStat || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const last = lines.length ? lines[lines.length - 1] : '';
+  const nfCount = Array.isArray(newFiles) ? newFiles.length : 0;
+  const parts = [last, nfCount ? t('ct_new_files', { n: nfCount }) : ''].filter(Boolean);
+  const fullParts = [String(diffStat || '').trim(), nfCount ? newFiles.join(', ') : ''].filter(Boolean);
+  return { short: parts.join(' · '), full: fullParts.join('\n') };
+};
+const DEFAULT_FALLBACK = ['groq', 'gemini', 'openrouter', 'antigravity'];
+const DEFAULT_ROLES = [
+  { name: 'researcher', provider: 'gemini', model: 'gemini-3.6-flash', fallback_order: null, panel: null },
+  { name: 'summarizer', provider: 'groq', model: 'openai/gpt-oss-120b', fallback_order: null, panel: null },
+  { name: 'coder', provider: 'groq', model: 'openai/gpt-oss-120b', fallback_order: null, panel: null },
+  { name: 'reviewer', provider: 'openrouter', model: 'deepseek/deepseek-v4.1-flash', fallback_order: null, panel: null },
+  { name: 'translator', provider: 'groq', model: 'openai/gpt-oss-120b', fallback_order: null, panel: null },
+  { name: 'classifier', provider: 'groq', model: 'openai/gpt-oss-20b', fallback_order: null, panel: null },
+  { name: 'extractor', provider: 'groq', model: 'openai/gpt-oss-120b', fallback_order: null, panel: null },
+  { name: 'consultant', provider: 'antigravity', model: 'gemini-4-neon-high', fallback_order: ['gemini', 'openrouter'],
+    panel: [
+      { provider: 'antigravity', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon' },
+      { provider: 'openrouter', model: 'meta/muse-spark-1.3', label: 'Muse Spark 1.3' },
+    ] },
+];
 const nowS = AW.nowS = () => Date.now() / 1000;
 AW.stLabel = k => { const v = t('s_' + k); return v === 's_' + k ? k : v; };
 AW.who = x => (x && x.source === 'mcp') ? 'Claude Code' : (x && x.source === 'cli') ? 'CLI' : ((x && x.source) || t('unknown'));
@@ -77,6 +146,7 @@ AW.mb = bytes => bytes == null ? '—' : (bytes / 1e6).toFixed(bytes < 1e7 ? 1 :
 /* ------------------------------------------------------------ state */
 const S = AW.state = {
   tab: 'overview', usage: null, model: null, auto: true, showTable: false,
+  codeTasks: [], codeTasksLoaded: false,
   calls: [], shown: [], sel: null, detail: null, paused: false, live: false, settings: null, storage: null,
   filters: { q: '', status: '', tool: '', prov: '' },
   job: null, attempt: null, ptab: {}, open: new Set(), blobs: new Map(), wrap: true,
@@ -85,19 +155,56 @@ let VIEW = null, SKIN = null;
 const emit = what => { if (VIEW) try { VIEW.update(what); } catch (e) { console.error(e); } };
 
 /* ------------------------------------------------------------ usage → overview model */
+function parseAntigravityBars(rawLimits) {
+  const list = Array.isArray(rawLimits) ? rawLimits : [];
+  const slots = [
+    { id: 'gem_5h', labelKey: 'ag_gem_5h', match: L => /gemini/i.test(L.group || '') && /five|5\s*h/i.test(L.window || '') },
+    { id: 'gem_wk', labelKey: 'ag_gem_wk', match: L => /gemini/i.test(L.group || '') && /week/i.test(L.window || '') },
+    { id: 'claude_5h', labelKey: 'ag_claude_5h', match: L => /claude/i.test(L.group || '') && /five|5\s*h/i.test(L.window || '') },
+    { id: 'claude_wk', labelKey: 'ag_claude_wk', match: L => /claude/i.test(L.group || '') && /week/i.test(L.window || '') },
+  ];
+  const usedIdx = new Set();
+  const bars = slots.map(slot => {
+    const idx = list.findIndex((L, i) => !usedIdx.has(i) && slot.match(L));
+    if (idx >= 0) {
+      usedIdx.add(idx);
+      const L = list[idx];
+      const pct = typeof L.remaining_pct === 'number' ? Math.max(0, Math.min(100, L.remaining_pct)) : null;
+      return {
+        id: slot.id, label: t(slot.labelKey), pct,
+        used: typeof L.used_pct === 'number' ? L.used_pct : (pct !== null ? Math.max(0, 100 - pct) : null),
+        resets: AW.relReset(L.resets), resetsAbs: AW.absReset(L.resets),
+      };
+    }
+    return { id: slot.id, label: t(slot.labelKey), pct: null, used: null, resets: null, resetsAbs: '' };
+  });
+  list.forEach((L, i) => {
+    if (usedIdx.has(i)) return;
+    const pct = typeof L.remaining_pct === 'number' ? Math.max(0, Math.min(100, L.remaining_pct)) : null;
+    bars.push({
+      id: 'extra_' + i, label: L.label || [L.group, L.window].filter(Boolean).join(' · '), pct,
+      used: typeof L.used_pct === 'number' ? L.used_pct : (pct !== null ? Math.max(0, 100 - pct) : null),
+      resets: AW.relReset(L.resets), resetsAbs: AW.absReset(L.resets),
+    });
+  });
+  return bars;
+}
+
 function buildModel(d) {
   const meters = [], notes = [];
   let tightest = null, req = 0, tok = 0, fail = 0;
   const consider = (pct, label, extra) => { if (pct !== null && (!tightest || pct < tightest.pct)) tightest = { pct, label, ...extra }; };
   const pctOf = (r, l) => (l && l > 0 && r !== null && r !== undefined) ? Math.max(0, Math.min(100, r / l * 100)) : null;
+  let agWorker = null;
   for (const w of d.workers || []) {
     req += w.today_requests || 0;
     tok += (w.today_tokens_in || 0) + (w.today_tokens_out || 0);
     fail += w.today_failed || 0;
-    if (!w.ready) { meters.push({ kind: 'nokey', provider: w.provider, name: w.provider }); continue; }
+    if (w.provider === 'antigravity') { agWorker = w; continue; }
+    if (!w.ready) { meters.push({ kind: 'nokey', provider: w.provider, name: w.provider, auth: w.auth || 'key' }); continue; }
     if (w.models && w.per_model_limits) {
       const group = { kind: 'group', provider: w.provider, name: w.provider, tier: w.tier, source: AW.bx(w.source),
-                      requests: w.today_requests, models: w.models.length, children: [] };
+                      requests: w.today_requests, models: w.models.length, children: [], auth: w.auth || 'key' };
       meters.push(group);
       for (const m of w.models) {
         const q = m.quota || {}, dq = q.day_requests;
@@ -121,7 +228,7 @@ function buildModel(d) {
     if (q && q.requests) {
       const rq = q.requests, pct = pctOf(rq.remaining, rq.limit);
       meters.push({ kind: 'provider', provider: w.provider, name: w.provider, remaining: rq.remaining, limit: rq.limit, pct,
-                    unit: 'req_day', reset: AW.bx(rq.reset), source: src, requests: w.today_requests });
+                    unit: 'req_day', reset: AW.bx(rq.reset), source: src, requests: w.today_requests, auth: w.auth || 'key' });
       consider(pct, w.provider, { remaining: rq.remaining, limit: rq.limit });
       if (q.tokens && Array.isArray(q.tokens.models) && q.tokens.models.length) {
         for (const tm of q.tokens.models) meters.push({ kind: 'window', provider: w.provider,
@@ -135,11 +242,66 @@ function buildModel(d) {
         remaining: q.per_minute.remaining, limit: q.per_minute.limit, pct: pctOf(q.per_minute.remaining, q.per_minute.limit),
         unit: 'req_min', reset: '60s', source: t('local_counter') });
     } else {
-      meters.push({ kind: 'unlimited', provider: w.provider, name: w.provider, requests: w.today_requests, source: AW.bx(w.source) });
+      meters.push({ kind: 'unlimited', provider: w.provider, name: w.provider, requests: w.today_requests, source: AW.bx(w.source), auth: w.auth || 'key' });
       if (w.note) notes.push(`${w.provider}: ${AW.bx(w.note)}`);
     }
     if (w.credits && w.free_tier === false) notes.push(t('credit', { p: w.provider, r: w.credits.remaining, l: w.credits.limit }));
   }
+
+  /* Antigravity (CLI provider, 4 quota bars via `agy usage`) */
+  const agRaw = d.antigravity || null;
+  const agAvailable = agRaw ? agRaw.available !== false : !!(agWorker && agWorker.ready);
+  const agOk = !!(agRaw && agRaw.ok && Array.isArray(agRaw.limits) && agRaw.limits.length);
+  const agBars = agOk ? parseAntigravityBars(agRaw.limits) : [];
+  for (const b of agBars) {
+    if (b.pct !== null) consider(b.pct, 'Antigravity · ' + b.label, { resets: b.resets, antigravity: true });
+  }
+  const antigravity = {
+    kind: 'antigravity', provider: 'antigravity', name: 'antigravity', auth: 'cli',
+    available: agAvailable, ok: agOk,
+    error: agRaw && agRaw.error ? AW.bx(agRaw.error) : null,
+    requests: agWorker ? (agWorker.today_requests || 0) : 0,
+    failed: agWorker ? (agWorker.today_failed || 0) : 0,
+    bars: agBars,
+  };
+  meters.push(antigravity);
+  if (antigravity.failed) notes.push(t('failed_requests', { p: 'antigravity', n: antigravity.failed }));
+
+  const readyMap = Object.fromEntries((d.workers || []).map(w => [w.provider, !!w.ready]));
+  if (agOk || agAvailable) readyMap.antigravity = readyMap.antigravity ?? agAvailable;
+  const fallbackOrder = (Array.isArray(d.fallback_order) && d.fallback_order.length ? d.fallback_order : DEFAULT_FALLBACK)
+    .map(p => ({ provider: p, ready: !!readyMap[p], auth: p === 'antigravity' ? 'cli' : 'key' }));
+  const roles = (Array.isArray(d.roles) && d.roles.length ? d.roles : DEFAULT_ROLES)
+    .map(r => ({
+      name: r.name, provider: r.provider, model: r.model,
+      fallback_order: r.fallback_order || null,
+      panel: Array.isArray(r.panel) && r.panel.length ? r.panel : null,
+    }));
+
+  const pRaw = d.paid || null;
+  let paid = null;
+  if (pRaw && typeof pRaw === 'object') {
+    const today = Number(pRaw.today_usd || 0);
+    const month = Number(pRaw.month_usd || 0);
+    const capDay = Number(pRaw.cap_today_usd || 0);
+    const capMonth = Number(pRaw.cap_month_usd || 0);
+    const dayPct = capDay > 0 ? Math.min(100, Math.max(0, today / capDay * 100)) : 0;
+    const monthPct = capMonth > 0 ? Math.min(100, Math.max(0, month / capMonth * 100)) : 0;
+    const dayLevel = capDay > 0 && today >= capDay ? 'cap' : dayPct >= 80 ? 'warn' : 'ok';
+    const monthLevel = capMonth > 0 && month >= capMonth ? 'cap' : monthPct >= 80 ? 'warn' : 'ok';
+    const level = (dayLevel === 'cap' || monthLevel === 'cap') ? 'cap' : (dayLevel === 'warn' || monthLevel === 'warn') ? 'warn' : 'ok';
+    const topModels = Object.entries(pRaw.by_model_today || {})
+      .map(([model, usd]) => ({ model, short: String(model).split('/').pop(), usd: Number(usd || 0) }))
+      .sort((a, b) => b.usd - a.usd)
+      .slice(0, 4);
+    paid = {
+      today, month, capDay, capMonth, dayPct, monthPct, dayLevel, monthLevel, level,
+      callsToday: Number(pRaw.calls_today || 0),
+      balance: typeof pRaw.balance_usd === 'number' ? pRaw.balance_usd : null,
+      topModels,
+    };
+  }
+
   const c = d.claude || {}, live = c.live || {};
   const limits = (live.limits || []).filter(L => typeof L.remaining_pct === 'number')
     .map(L => ({ label: AW.trLabel(L.label), pct: L.remaining_pct, used: L.used_pct, resets: AW.bx(L.resets) }));
@@ -147,6 +309,7 @@ function buildModel(d) {
   const tt = c.totals || {};
   return {
     generated: d.generated_at, meters, notes, tightest, kpis: { req, tok, fail }, efficiency: d.efficiency || null,
+    paid, antigravity, fallbackOrder, roles,
     claude: { limits, pending: !!live.pending, ok: !!live.ok, error: live.error ? AW.bx(live.error) : null,
               age: live.age_sec, refreshing: !!live.refreshing,
               calls: tt.calls || 0, out: tt.out || 0, cacheRead: tt.cache_read || 0, sessions: c.today_sessions || 0,
@@ -157,12 +320,21 @@ function buildModel(d) {
 
 /* ------------------------------------------------------------ data loading */
 let usageTimer = null;
+AW.loadCodeTasks = async () => {
+  try {
+    const d = await (await fetch('/api/code_tasks?limit=20', { cache:'no-store' })).json();
+    S.codeTasks = Array.isArray(d) ? d : [];
+    S.codeTasksLoaded = true;
+  } catch (e) { /* keep last known list */ }
+  emit('code_tasks');
+};
 AW.refreshUsage = async () => {
   try {
     const d = await (await fetch('/api/usage', { cache:'no-store' })).json();
     if (d.error) { S.usageError = d.error; } else { S.usage = d; S.model = buildModel(d); S.usageError = null; }
   } catch (e) { S.usageError = t('unreachable'); }
   emit('usage');
+  AW.loadCodeTasks();
 };
 AW.setAuto = on => {
   S.auto = on;
@@ -342,13 +514,15 @@ AW.httpCode = err => { const m = /HTTP (\d{3})/.exec(err || ''); return m ? m[1]
 
 /* ------------------------------------------------------------ live stream */
 function setLive(on) { if (S.live !== on) { S.live = on; emit('live'); } }
-let pending = null;
+let pending = null, pendingCt = null;
 const schedule = () => { clearTimeout(pending); pending = setTimeout(AW.loadCalls, 200); };
+const scheduleCodeTasks = () => { clearTimeout(pendingCt); pendingCt = setTimeout(AW.loadCodeTasks, 200); };
 function connect() {
-  if (!window.EventSource) { setInterval(AW.loadCalls, 3000); return; }
+  if (!window.EventSource) { setInterval(AW.loadCalls, 3000); setInterval(AW.loadCodeTasks, 10000); return; }
   const es = new EventSource('/api/stream');
-  es.addEventListener('hello', () => { setLive(true); schedule(); });
+  es.addEventListener('hello', () => { setLive(true); schedule(); scheduleCodeTasks(); });
   es.addEventListener('activity', schedule);
+  es.addEventListener('code_tasks', scheduleCodeTasks);
   es.onopen = () => setLive(true);
   es.onerror = () => setLive(false);
 }
@@ -430,7 +604,7 @@ setInterval(() => {
   for (const el of document.querySelectorAll('[data-since]')) el.textContent = dfmt(nowS() - +el.dataset.since);
   emit('tick');
 }, 1000);
-setInterval(AW.loadCalls, 15000);  /* safety net if the stream silently stalls */
+setInterval(() => { AW.loadCalls(); AW.loadCodeTasks(); }, 15000);  /* safety net if the stream silently stalls */
 
 /* ------------------------------------------------------------ boot */
 AW.boot = () => {

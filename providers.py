@@ -1,5 +1,5 @@
 """Single code path for free API providers (all OpenAI-compatible chat endpoints)."""
-import http.client, io, json, os, re, socket, threading, time, urllib.parse, urllib.request, urllib.error
+import concurrent.futures, datetime, http.client, io, json, os, re, shutil, socket, subprocess, tempfile, threading, time, urllib.parse, urllib.request, urllib.error
 
 import activity as T
 import cache as C
@@ -59,9 +59,20 @@ PROVIDERS = {
         "url": "https://openrouter.ai/api/v1/chat/completions",
         "models_url": "https://openrouter.ai/api/v1/models",
         "key_env": ["OPENROUTER_API_KEY"],
-        "default_model": "nvidia/nemotron-3-super-120b-a12b:free",
+        "default_model": "nvidia/nemotron-3.5-super-vl:free",
         "light_model": "nvidia/nemotron-3.5-lightning:free",
+        # 2026-12-15: nemotron-3-super free tier removed (404); glm-5.3:free is a shared, often 429 pool
+        "pool": ["meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-lightning:free"],
         "max_input_chars": 200_000,
+    },
+    "antigravity": {
+        "cli": "agy",
+        "key_env": [],
+        "default_model": "gemini-4-neon-high",
+        "light_model": "gemini-4-hydrogen-medium",
+        # used when another role falls back here: cheap model, Google AI Pro quota
+        "fallback_model": "gemini-4-hydrogen-medium",
+        "max_input_chars": 1_500_000,
     },
 }
 
@@ -71,38 +82,51 @@ DEFAULT_ROLES = {
     # if the task requests something else, the task wins.
     "researcher":  {"provider": "gemini", "model": "gemini-3.6-flash", "whole_files": True,
                     "max_tokens": 4096,
+                    "fallback_models": {"openrouter": "deepseek/deepseek-v4.1-flash"},
                     "system": "You are a research analyst. Read the given source carefully and answer only from facts stated in it. Write 'unclear' where you are not sure. Default format: short bullets with numbered citations."},
     "summarizer":  {"provider": "groq", "model": "openai/gpt-oss-120b", "whole_files": True,
                     "max_tokens": 2048, "min_tokens": 512,
+                    "fallback_models": {"openrouter": "deepseek/deepseek-v4.1-flash"},
                     # Gemini keeps thinking here: measured on a Turkish transcript, "minimal" missed
                     # items and fields the default caught (5.8 s vs 18 s, +2.8K thinking tokens)
                     "reasoning_effort": {"groq": "low"},
                     "system": "Summarize the text faithfully. Do not add new information or opinions. Default format: at most 8 bullets."},
     "coder":       {"provider": "groq", "model": "openai/gpt-oss-120b",
-                    "max_tokens": 4096, "min_tokens": 1536, "reasoning_effort": {"gemini": "low"},
+                    "max_tokens": 4096, "min_tokens": 1536, "reasoning_effort": {"gemini": "low", "openrouter": "low"},
                     "system": "You are a software engineer. Produce only working code; no explanations unless asked. Follow the existing language and style conventions."},
-    "reviewer":    {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-                    "whole_files": True, "max_tokens": 4096,
+    "reviewer":    {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash",
+                    "whole_files": True, "max_tokens": 16384,
+                    "reasoning_effort": {"openrouter": "low", "groq": "low", "gemini": "low"},
+                    "fallback_models": {"openrouter": "nvidia/nemotron-3.5-super-vl:free"},
                     "system": "You are a code/text reviewer. List only concrete, verifiable defects. For each: where, why it is wrong, how it is triggered. If there are none, say there are no findings."},
     "translator":  {"provider": "groq", "model": "openai/gpt-oss-120b",
-                    "reasoning_effort": {"groq": "low", "gemini": "minimal"},
+                    "reasoning_effort": {"groq": "low", "gemini": "minimal", "openrouter": "low"},
                     "max_tokens": 4096, "min_tokens": 512, "out_ratio": 1.3,
                     "system": "Translate the given text into the requested language. Translate every word of natural language; keep code, identifiers, file paths, URLs and formatting unchanged. No explanations; return only the translation."},
     "classifier":  {"provider": "groq", "model": "openai/gpt-oss-20b",
-                    "reasoning_effort": {"groq": "low", "gemini": "minimal"},
+                    "reasoning_effort": {"groq": "low", "gemini": "minimal", "openrouter": "low"},
                     "max_tokens": 512, "min_tokens": 256,
                     "fallback_models": {"gemini": "gemini-3.5-flash-lite"},
                     "system": "You are a classifier. Return only the requested label and nothing else."},
     "extractor":   {"provider": "groq", "model": "openai/gpt-oss-120b",
-                    "reasoning_effort": {"groq": "low", "gemini": "minimal"},
+                    "reasoning_effort": {"groq": "low", "gemini": "minimal", "openrouter": "low"},
                     "max_tokens": 2048, "min_tokens": 512,
                     "fallback_models": {"gemini": "gemini-3.5-flash-lite"}, "validate": "json",
                     "system": "Extract the requested fields from the text and return them as valid JSON. Use null for missing fields. Output nothing but JSON."},
+    "consultant":  {"provider": "antigravity", "model": "gemini-4-neon-high", "whole_files": True,
+                    "max_tokens": 16384,
+                    "panel": [
+                        {"provider": "antigravity", "model": "gemini-4-neon-high", "label": "Gemini 4 Neon"},
+                        {"provider": "openrouter", "model": "meta/muse-spark-1.3", "label": "Muse Spark 1.3"},
+                    ],
+                    "fallback_order": ["gemini", "openrouter"],
+                    "system": "You are a senior technical consultant and second-opinion advisor. Analyze the problem thoroughly, surface tradeoffs, hidden risks, edge cases, and concrete recommendations. Be direct and evidence-based; state assumptions clearly."},
 }
 
 # Groq is free with a large quota; Gemini (Tier 1, paid) is for large-context tasks;
 # OpenRouter is free but ~50 requests/day -> last.
-FALLBACK_ORDER = ["groq", "gemini", "openrouter"]
+# antigravity last: subscription quota, slower (CLI), but works when the API tiers are down
+FALLBACK_ORDER = ["groq", "gemini", "openrouter", "antigravity"]
 
 
 # whole_files: file is not split in fanout. When a chunk is out of context, summary/review
@@ -293,6 +317,68 @@ def _cooldown_from_error(provider, model, code, detail, headers):
             _set_cooldown(provider, model, now + ra, f"retry-after {int(ra)}s")
             return True
     elif code == 404 and "model_not_found" in (detail or "").lower():
+        _set_cooldown(provider, model, now + 6 * 3600, "model not found")
+        return True
+    return False
+
+
+AGY_MAX_ARGV_BYTES = 100_000
+# headless agy cannot prompt; without these the model's read-only shell calls are auto-denied
+# and it returns "no output produced". cwd is an empty temp dir, so these only see input.txt.
+AGY_READONLY_SETTINGS = json.dumps({"permissions": {"allow": [
+    f"command({c})" for c in ("cat", "head", "tail", "grep", "wc", "sed", "awk", "sort", "uniq", "ls")]}})
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CLI_QUOTA_RE = re.compile(
+    r"quota|rate.?limit|limit\s+(?:reached|exceeded)|resource.?exhausted|"
+    r"too many requests|\b429\b|weekly limit|five hour limit|0%\s*remaining|exhausted",
+    re.I,
+)
+_CLI_AUTH_RE = re.compile(
+    r"not logged in|unauthenticated|unauthorized|authentication|"
+    r"auth(?:orization)?\s+(?:failed|error|required|expired)|login\s+required|"
+    r"invalid\s+credentials|permission\s+denied|\b401\b|\b403\b|sign in",
+    re.I,
+)
+_CLI_MODEL_RE = re.compile(
+    r"model[_\s]+not[_\s]+found|unknown\s+model|invalid\s+model|unsupported\s+model",
+    re.I,
+)
+_ISO_TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\b")
+
+
+def _parse_reset_ts(detail, now):
+    """Parse a future ISO-8601 reset timestamp (within 7 days) from CLI error text."""
+    m = _ISO_TS_RE.search(detail or "")
+    if not m:
+        return None
+    try:
+        s = m.group(1)
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        ts = datetime.datetime.fromisoformat(s).timestamp()
+        if now < ts <= now + 7 * 86400:
+            return ts
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def _cooldown_from_cli_error(provider, model, detail):
+    """Map CLI quota/auth/model errors to the cooldown mechanism. Returns True if set."""
+    if not detail:
+        return False
+    now = time.time()
+    if _CLI_QUOTA_RE.search(detail):
+        until = _parse_reset_ts(detail, now)
+        if until is None:
+            wait = _parse_try_again(detail)
+            until = now + wait if (wait is not None and wait > 0) else now + 3600
+        _set_cooldown(provider, model, until, "quota exhausted")
+        return True
+    if _CLI_AUTH_RE.search(detail):
+        _set_cooldown(provider, model, now + 3600, "auth error")
+        return True
+    if _CLI_MODEL_RE.search(detail):
         _set_cooldown(provider, model, now + 6 * 3600, "model not found")
         return True
     return False
@@ -558,15 +644,32 @@ def _tpm_penalize(key, need, wait, limit, now=None):
 
 
 def api_key(provider):
-    for env in PROVIDERS[provider]["key_env"]:
+    for env in (PROVIDERS.get(provider) or {}).get("key_env") or ():
         v = os.environ.get(env)
         if v:
             return v
     return None
 
 
+def cli_path(cfg):
+    """Resolved CLI executable for a CLI-backed provider; AI_WORKERS_NO_CLI=1 disables them
+    (tests set it so fallback chains never spawn the real agy)."""
+    if os.environ.get("AI_WORKERS_NO_CLI") == "1":
+        return None
+    return shutil.which(cfg["cli"])
+
+
+def is_available(provider):
+    cfg = PROVIDERS.get(provider)
+    if not cfg:
+        return False
+    if cfg.get("cli"):
+        return bool(cli_path(cfg))
+    return bool(api_key(provider))
+
+
 def available_providers():
-    return [p for p in PROVIDERS if api_key(p)]
+    return [p for p in PROVIDERS if is_available(p)]
 
 
 _POOL_MAX_IDLE = 8
@@ -653,6 +756,205 @@ def _post(url, key, payload, timeout=180):
 
 LEDGER = os.path.join(CONFIG_DIR, "ledger.jsonl")
 RATELIMIT_SNAPSHOT = os.path.join(CONFIG_DIR, "ratelimit.json")
+OPENROUTER_PRICES_FILE = os.path.join(CONFIG_DIR, "openrouter_prices.json")
+_DEFAULT_PRICES_FILE = OPENROUTER_PRICES_FILE
+OPENROUTER_PRICES_TTL = 86400
+DEFAULT_PAID_DAILY_USD = 1.0
+DEFAULT_PAID_MONTHLY_USD = 15.0
+
+_prices_lock = threading.Lock()
+_prices_mem = None  # (path, mtime, ts, prices_dict)
+
+
+def is_paid_model(provider, model):
+    """True for OpenRouter paid models (model id not ending in ':free')."""
+    if provider != "openrouter" or not model:
+        return False
+    return not str(model).endswith(":free")
+
+
+def _prices_path():
+    if OPENROUTER_PRICES_FILE != _DEFAULT_PRICES_FILE:
+        return OPENROUTER_PRICES_FILE
+    return os.path.join(CONFIG_DIR, "openrouter_prices.json")
+
+
+def _parse_openrouter_prices(data):
+    out = {}
+    for m in (data.get("data") or []):
+        mid = m.get("id")
+        pr = m.get("pricing") or {}
+        if not mid or not isinstance(pr, dict):
+            continue
+        try:
+            prompt_p = float(pr.get("prompt") or 0)
+            comp_p = float(pr.get("completion") or 0)
+        except (TypeError, ValueError):
+            continue
+        if prompt_p < 0 or comp_p < 0:
+            continue
+        out[mid] = {"prompt": prompt_p, "completion": comp_p}
+    return out
+
+
+def _openrouter_prices():
+    """Return {model_id: {'prompt': usd/tok, 'completion': usd/tok}}, cached 24h on disk."""
+    global _prices_mem
+    path = _prices_path()
+    now = time.time()
+    stale_prices = None
+    with _prices_lock:
+        try:
+            st = os.stat(path)
+            if _prices_mem and _prices_mem[0] == path and _prices_mem[1] == st.st_mtime_ns:
+                if now - _prices_mem[2] < OPENROUTER_PRICES_TTL:
+                    return _prices_mem[3]
+                stale_prices = _prices_mem[3]
+            else:
+                with open(path, encoding="utf-8") as f:
+                    cached = json.load(f)
+                ts = float(cached.get("ts") or 0)
+                prices = cached.get("prices")
+                if isinstance(prices, dict):
+                    if now - ts < OPENROUTER_PRICES_TTL:
+                        _prices_mem = (path, st.st_mtime_ns, ts, prices)
+                        return prices
+                    stale_prices = prices
+        except (OSError, ValueError, TypeError):
+            pass
+
+    headers = {"User-Agent": UA, "Accept": "application/json"}
+    key = api_key("openrouter")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(PROVIDERS["openrouter"]["models_url"], headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode())
+        prices = _parse_openrouter_prices(data)
+        with _prices_lock:
+            try:
+                os.makedirs(os.path.dirname(path) or CONFIG_DIR, exist_ok=True)
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"ts": now, "prices": prices}, f)
+                os.replace(tmp, path)
+                st = os.stat(path)
+                _prices_mem = (path, st.st_mtime_ns, now, prices)
+            except OSError:
+                _prices_mem = (path, 0, now, prices)
+        return prices
+    except Exception:
+        return stale_prices or {}
+
+
+def _call_cost_usd(provider, model, usage):
+    """Real cost from OpenRouter response.usage.cost, else estimate from cached model prices.
+    Free models always cost 0.0."""
+    if provider != "openrouter" or not is_paid_model(provider, model):
+        return 0.0
+    usage = usage or {}
+    if "cost" in usage and usage["cost"] is not None:
+        try:
+            c = float(usage["cost"])
+            if c >= 0:
+                return c
+        except (TypeError, ValueError):
+            pass
+    prices = _openrouter_prices()
+    pr = prices.get(model)
+    if not pr:
+        return 0.0
+    try:
+        in_tok = float(usage.get("prompt_tokens") or 0)
+        out_tok = float(usage.get("completion_tokens") or 0)
+        return max(0.0, in_tok * float(pr.get("prompt") or 0) + out_tok * float(pr.get("completion") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _paid_caps():
+    daily, monthly = DEFAULT_PAID_DAILY_USD, DEFAULT_PAID_MONTHLY_USD
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict):
+            if cfg.get("paid_daily_usd") is not None:
+                daily = float(cfg["paid_daily_usd"])
+            if cfg.get("paid_monthly_usd") is not None:
+                monthly = float(cfg["paid_monthly_usd"])
+    except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError, OSError):
+        pass
+    return daily, monthly
+
+
+def _fmt_usd(v):
+    v = float(v or 0.0)
+    if v == 0.0 or abs(v) >= 0.01:
+        return f"${v:.2f}"
+    return f"${v:.4f}"
+
+
+def paid_spend():
+    """Today's and this month's (local date) paid spend from ledger.jsonl + configured caps."""
+    cap_daily, cap_monthly = _paid_caps()
+    lt = time.localtime()
+    day0 = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    month0 = int(time.mktime((lt.tm_year, lt.tm_mon, 1, 0, 0, 0, 0, 0, -1)))
+    today_usd = 0.0
+    month_usd = 0.0
+    by_model = {}
+    calls_today = 0
+    try:
+        with open(LEDGER, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("cached"):
+                    continue
+                ts = row.get("ts") or 0
+                if ts < month0:
+                    continue
+                try:
+                    cost = float(row.get("cost_usd") or 0.0)
+                except (TypeError, ValueError):
+                    cost = 0.0
+                paid = cost > 0 or is_paid_model(row.get("provider"), row.get("model"))
+                if not paid:
+                    continue
+                if cost > 0:
+                    month_usd += cost
+                if ts >= day0:
+                    if cost > 0:
+                        today_usd += cost
+                    if cost > 0 or row.get("ok"):
+                        calls_today += 1
+                        m = row.get("model") or "unknown"
+                        by_model[m] = by_model.get(m, 0.0) + cost
+    except FileNotFoundError:
+        pass
+    return {
+        "today_usd": round(today_usd, 6),
+        "month_usd": round(month_usd, 6),
+        "cap_today_usd": cap_daily,
+        "cap_month_usd": cap_monthly,
+        "by_model_today": {k: round(v, 6) for k, v in sorted(by_model.items(), key=lambda kv: -kv[1])},
+        "calls_today": calls_today,
+    }
+
+
+def _paid_budget_error(provider, model):
+    """Error string when paid daily/monthly cap is reached; never blocks free models."""
+    if not is_paid_model(provider, model):
+        return None
+    sp = paid_spend()
+    if sp["cap_today_usd"] is not None and sp["today_usd"] >= sp["cap_today_usd"]:
+        return f"paid budget exhausted (today {_fmt_usd(sp['today_usd'])} / {_fmt_usd(sp['cap_today_usd'])})"
+    if sp["cap_month_usd"] is not None and sp["month_usd"] >= sp["cap_month_usd"]:
+        return f"paid budget exhausted (month {_fmt_usd(sp['month_usd'])} / {_fmt_usd(sp['cap_month_usd'])})"
+    return None
 
 
 def _rl_from_headers(h):
@@ -683,6 +985,7 @@ def _record_unlocked(provider, model, role, res, headers):
             "in": (res.get("tokens") or {}).get("in") or 0,
             "out": (res.get("tokens") or {}).get("out") or 0,
             "think": (res.get("tokens") or {}).get("think") or 0,
+            "cost_usd": round(float(res.get("cost_usd") or 0.0), 8),
         }
         if not res.get("ok"):
             row["error"] = str(res.get("error"))[:200]
@@ -755,6 +1058,7 @@ def chat(provider, prompt, system=None, model=None, max_tokens=4096,
                model=res.get("model") or model or cfg.get("default_model"),
                error=res.get("error"), tokens=tok, finish_reason=res.get("finish_reason"),
                truncated=res.get("truncated") or None, warning=res.get("warning"),
+               cost_usd=res.get("cost_usd"),
                response=T.blob(res.get("text")) if res.get("ok") else None)
         return res
 
@@ -763,6 +1067,8 @@ def _build_payload(provider, model, msgs, max_tokens, temperature, reasoning_eff
     """Request body; reasoning_effort is sent only to providers/models that accept it."""
     payload = {"model": model, "messages": msgs, "max_tokens": max_tokens,
                "temperature": temperature}
+    if provider == "openrouter":
+        payload["usage"] = {"include": True}
     if isinstance(reasoning_effort, dict):  # per-provider efforts
         eff = reasoning_effort.get(provider)
     else:  # plain string keeps the old meaning: Groq only
@@ -770,6 +1076,10 @@ def _build_payload(provider, model, msgs, max_tokens, temperature, reasoning_eff
     if eff:
         if provider == "gemini":
             payload["reasoning_effort"] = eff
+        elif provider == "openrouter":
+            # OpenRouter's unified knob; caps hidden thinking so paid reasoning models
+            # (deepseek-v4.1-flash) do not burn the whole max_tokens before answering
+            payload["reasoning"] = {"effort": eff}
         elif PROVIDERS[provider].get("reasoning") and str(model).startswith("openai/gpt-oss"):
             payload["reasoning_effort"] = eff
     return payload
@@ -790,27 +1100,126 @@ def _think_tokens(usage):
         return 0
 
 
+def _chat_cli(sp, provider, cfg, exe, prompt, system, model, timeout, role, cls):
+    """Run a CLI-backed provider (e.g. agy) as a subprocess in a fresh empty temp dir."""
+    full_prompt = f"{system}\n\n{prompt}" if system else prompt
+    size = len(prompt) + len(system or "")
+    timeout_s = max(1, int(timeout))
+    with tempfile.TemporaryDirectory(prefix=f"ai-workers-{cfg['cli']}-") as workdir:
+        if len(full_prompt.encode("utf-8")) > AGY_MAX_ARGV_BYTES:
+            input_path = os.path.join(workdir, "input.txt")
+            with open(input_path, "w", encoding="utf-8") as f:
+                f.write(full_prompt)
+            cli_prompt = (
+                "Read the file input.txt in the current working directory. "
+                "It contains the full prompt and input data. Follow all instructions "
+                "in it and provide only your answer."
+            )
+        else:
+            cli_prompt = full_prompt
+        # no "--mode plan": in plan mode task-like prompts ("read X, return JSON") produce an
+        # implementation_plan.md instead of the answer. Default mode + no edit permission instead.
+        cli_prompt = ("Answer directly in your reply. Do not create or edit files and do not "
+                      "write a plan.\n\n" + cli_prompt)
+        argv = [exe, "-p", cli_prompt, "--model", model,
+                "--print-timeout", f"{timeout_s}s", "--settings", AGY_READONLY_SETTINGS]
+        try:
+            proc = subprocess.run(
+                argv, cwd=workdir, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout_s + 15,
+            )
+        except FileNotFoundError:
+            return {"ok": False, "skipped": True, "provider": provider, "model": model,
+                    "error": f"cli not found ({cfg['cli']})"}
+        except subprocess.TimeoutExpired:
+            err = f"TimeoutExpired: {cfg['cli']} timed out after {timeout_s}s"
+            res = {"ok": False, "provider": provider, "model": model, "error": err}
+            _record(provider, model, role, res, None)
+            sp.set(tries=1)
+            return res
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            res = {"ok": False, "provider": provider, "model": model, "error": err}
+            _record(provider, model, role, res, None)
+            sp.set(tries=1)
+            return res
+
+    stderr = (proc.stderr or "").strip()
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        combined = "\n".join(x for x in (stderr, stdout) if x)
+        _cooldown_from_cli_error(provider, model, combined)
+        detail = combined[:600] or f"exit code {proc.returncode}"
+        res = {"ok": False, "provider": provider, "model": model,
+               "error": f"{cfg['cli']} failed (rc={proc.returncode}): {detail}"}
+        _record(provider, model, role, res, None)
+        sp.set(tries=1)
+        return res
+
+    text = _THINK_RE.sub("", proc.stdout or "").strip()
+    if not text:
+        combined = "\n".join(x for x in (stderr, stdout) if x)
+        _cooldown_from_cli_error(provider, model, combined)
+        detail = stderr[:600] if stderr else "empty response"
+        res = {"ok": False, "provider": provider, "model": model,
+               "error": f"{cfg['cli']} empty response: {detail}" if stderr else f"{cfg['cli']} returned empty response"}
+        _record(provider, model, role, res, None)
+        sp.set(tries=1)
+        return res
+
+    in_tok = int(round(est_tokens(provider, model, size, cls)))
+    out_tok = int(round(est_tokens(provider, model, len(text), script_class(text))))
+    res = {
+        "ok": True,
+        "provider": provider,
+        "model": model,
+        "text": text,
+        "tokens": {"in": in_tok, "out": out_tok, "think": 0},
+        "cost_usd": 0.0,
+        "finish_reason": "stop",
+        "warning": None,
+        "truncated": False,
+    }
+    _record(provider, model, role, res, None)
+    sp.set(tries=1)
+    return res
+
+
 def _chat(sp, provider, prompt, system, model, max_tokens, temperature, retries, timeout, role,
           reasoning_effort=None, retry_429=True):
     if provider not in PROVIDERS:
         return {"ok": False, "skipped": True, "provider": provider, "model": model,
                 "error": f"unknown provider: {provider}"}
     cfg = PROVIDERS[provider]
-    key = api_key(provider)
-    if not key:
-        return {"ok": False, "skipped": True, "provider": provider, "model": model,
-                "error": f"missing key ({ENV_FILE} -> {cfg['key_env'][0]}=...)"}
-    cool = _cooling(provider, model or cfg["default_model"])
+    use_model = model or cfg["default_model"]
+    if cfg.get("cli"):
+        exe = cli_path(cfg)
+        if not exe:
+            return {"ok": False, "skipped": True, "provider": provider, "model": use_model,
+                    "error": f"cli not found ({cfg['cli']})"}
+    else:
+        key = api_key(provider)
+        if not key:
+            return {"ok": False, "skipped": True, "provider": provider, "model": model,
+                    "error": f"missing key ({ENV_FILE} -> {cfg['key_env'][0]}=...)"}
+    cool = _cooling(provider, use_model)
     if cool:
         return {"ok": False, "skipped": True, "provider": provider,
-                "model": model or cfg["default_model"], "error": cool}
+                "model": use_model, "error": cool}
+    budget_err = _paid_budget_error(provider, use_model)
+    if budget_err:
+        return {"ok": False, "skipped": True, "provider": provider,
+                "model": use_model, "error": budget_err}
     size = len(prompt) + len(system or "")
     cls = script_class((system or "") + prompt)
-    budget = _input_cap_chars(provider, model or cfg["default_model"], cls)
+    budget = _input_cap_chars(provider, use_model, cls)
     if size > budget:
         return {"ok": False, "skipped": True, "provider": provider, "model": model,
                 "error": f"input too large: {size} characters > {provider} budget "
                          f"{budget} (max_tokens {max_tokens})"}
+    if cfg.get("cli"):
+        return _chat_cli(sp, provider, cfg, exe, prompt, system, use_model, timeout, role, cls)
     msgs = ([{"role": "system", "content": system}] if system else []) + \
            [{"role": "user", "content": prompt}]
     retries = max(1, retries)
@@ -854,11 +1263,13 @@ def _chat(sp, provider, prompt, system, model, max_tokens, temperature, retries,
             choice = (data.get("choices") or [{}])[0]
             text = _THINK_RE.sub("", (choice.get("message") or {}).get("content") or "")
             usage = data.get("usage") or {}
+            cost_usd = _call_cost_usd(provider, payload["model"], usage)
             res = {
                 "ok": True, "provider": provider, "model": payload["model"],
                 "text": text.strip(),
                 "tokens": {"in": usage.get("prompt_tokens"), "out": usage.get("completion_tokens"),
                            "think": _think_tokens(usage)},
+                "cost_usd": round(cost_usd, 8),
                 "finish_reason": choice.get("finish_reason"),
                 "warning": (
                     "Empty response: model exhausted token budget in thinking step. "
@@ -965,7 +1376,7 @@ def run(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=None,
     key = None
     if not no_cache:
         key = C.make_key(role=role, system=spec.get("system"), provider=spec.get("provider"),
-                         model=spec.get("model"), pool=spec.get("pool"),
+                         model=spec.get("model"), pool=spec.get("pool"), panel=spec.get("panel"),
                          fallback_models=spec.get("fallback_models"), validate=spec.get("validate"),
                          reasoning_effort=spec.get("reasoning_effort"), override=model,
                          max_tokens=max_tokens, prompt=prompt)
@@ -976,32 +1387,24 @@ def run(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=None,
             _record_cached(hit, role)
             return hit
     res = _route(spec, prompt, max_tokens, model, no_fallback, role)
-    if res.get("ok") and isinstance(res.get("text"), str):
+    if res.get("ok") and isinstance(res.get("text"), str) and not res.get("panel"):
         res["text"] = strip_echoed_header(res["text"], prompt)
-    if key and res.get("ok") and not res.get("warning_note"):
+    panel_degraded = bool(res.get("panel_fallback")) or (
+        isinstance(res.get("panel"), list) and any(not m.get("ok") for m in res["panel"])
+    )
+    if key and res.get("ok") and not res.get("warning_note") and not panel_degraded:
         C.put(key, res)
     return res
 
 
-def _route(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=None):
-    """Route one job: primary model, same-provider siblings (pool), then other providers.
+def _short_err(err):
+    return " ".join(str(err or "error").split())[:120]
 
-    Returns the chat() result plus "route": candidates tried/skipped before the winner
-    (each {"provider", "model", "error"}). max_tokens=None sizes the answer per candidate."""
+
+def _route_groups(spec, prompt, groups, max_tokens=None, role=None):
+    """Execute ordered candidate groups; returns winning result dict with 'route'."""
     system = spec.get("system")
     kw = dict(system=system, role=role, reasoning_effort=spec.get("reasoning_effort"))
-    prov = spec["provider"]
-    pcfg = PROVIDERS.get(prov) or {}
-    prim = model or spec.get("model") or pcfg.get("default_model")
-    same = [(prov, prim)]
-    if not model:
-        pool = spec.get("pool") or pcfg.get("pool") or []
-        same += [(prov, m) for m in pool if m != prim]
-    groups = [same]
-    if not no_fallback:
-        fm = spec.get("fallback_models") or {}
-        groups += [[(q, fm.get(q) or PROVIDERS[q]["default_model"])] for q in FALLBACK_ORDER if q != prov]
-
     size = len(prompt) + len(system or "")
     cls = script_class((system or "") + prompt)
     route, best, dead = [], None, set()
@@ -1010,7 +1413,7 @@ def _route(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=No
         for p, m in group:
             if p in dead:
                 continue
-            err = _cooling(p, m)
+            err = _cooling(p, m) or _paid_budget_error(p, m)
             mt = None
             if not err:
                 mt, err = _auto_tokens(spec, p, m, size, max_tokens, cls)
@@ -1047,12 +1450,162 @@ def _route(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=No
                 return res
             route.append({"provider": p, "model": res.get("model") or m,
                           "error": res.get("error")})
-            if str(res.get("error")).startswith(("missing key", "unknown provider")):
+            if str(res.get("error")).startswith(("missing key", "unknown provider", "cli not found")):
                 dead.add(p)  # siblings cannot work either
     if best:
         best["route"] = route
         return best
     return {"ok": False, "error": "all providers failed", "route": route}
+
+
+def _run_panel(spec, prompt, max_tokens=None, no_fallback=False, role=None):
+    """Run all panel members concurrently and combine answers in panel order.
+    Falls back to the role's fallback chain only if every panel member fails."""
+    members = spec.get("panel") or []
+    system = spec.get("system")
+    size = len(prompt) + len(system or "")
+    cls = script_class((system or "") + prompt)
+
+    def run_member(mem):
+        p = mem["provider"]
+        pcfg = PROVIDERS.get(p) or {}
+        m = mem.get("model") or pcfg.get("default_model")
+        label = mem.get("label") or f"{p}/{m}"
+        t0 = time.monotonic()
+        mt, size_err = _auto_tokens(spec, p, m, size, max_tokens, cls)
+        if size_err:
+            res = {"ok": False, "skipped": True, "provider": p, "model": m, "error": size_err}
+        else:
+            res = chat(p, prompt, system=system, model=m, max_tokens=mt, role=role,
+                       reasoning_effort=spec.get("reasoning_effort"), retry_429=True)
+        elapsed = round(time.monotonic() - t0, 3)
+        return mem, label, res, elapsed
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(members))) as ex:
+        futs = [ex.submit(T.bound(run_member), mem) for mem in members]
+        results = [f.result() for f in futs]
+
+    panel_meta = []
+    answered = 0
+    sections = []
+    for mem, label, r, elapsed in results:
+        p = r.get("provider") or mem["provider"]
+        m = r.get("model") or mem.get("model") or (PROVIDERS.get(p) or {}).get("default_model")
+        ok = bool(r.get("ok")) and not (r.get("warning") and not (r.get("text") or "").strip())
+        cost = round(float(r.get("cost_usd") or 0.0), 8)
+        entry = {
+            "label": label,
+            "provider": p,
+            "model": m,
+            "ok": ok,
+            "cost_usd": cost,
+            "seconds": elapsed,
+        }
+        if ok:
+            answered += 1
+            ans = strip_echoed_header(r.get("text") or "", prompt)
+            sections.append(f"### {label}\n{ans}")
+        else:
+            err = _short_err(r.get("error") or r.get("warning") or "error")
+            entry["error"] = err
+            sections.append(f"### {label}\n(yanıt yok: {err})")
+        panel_meta.append(entry)
+
+    if answered > 0:
+        return {
+            "ok": True,
+            "provider": "panel",
+            "model": " + ".join(str(pm["model"] or "").rsplit("/", 1)[-1] for pm in panel_meta),
+            "text": "\n\n".join(sections),
+            "tokens": {
+                "in": sum((r.get("tokens") or {}).get("in") or 0 for _, _, r, _ in results),
+                "out": sum((r.get("tokens") or {}).get("out") or 0 for _, _, r, _ in results),
+                "think": sum((r.get("tokens") or {}).get("think") or 0 for _, _, r, _ in results),
+            },
+            "cost_usd": round(sum(pm["cost_usd"] for pm in panel_meta), 8),
+            "panel": panel_meta,
+            "route": [],
+            "finish_reason": "stop",
+            "warning": None,
+            "truncated": any(r.get("truncated") for _, _, r, _ in results if r.get("ok")),
+        }
+
+    panel_route = [{"provider": pm["provider"], "model": pm["model"],
+                    "error": r.get("error") or pm.get("error")}
+                   for pm, (_, _, r, _) in zip(panel_meta, results)]
+    if no_fallback:
+        return {"ok": False, "error": "all panel members failed",
+                "route": panel_route, "panel": panel_meta}
+
+    tried = {(pm["provider"], pm["model"]) for pm in panel_meta}
+    fm = spec.get("fallback_models") or {}
+    fb_order = spec.get("fallback_order") or FALLBACK_ORDER
+    fb_groups = []
+    for q in fb_order:
+        qcfg = PROVIDERS.get(q) or {}
+        cand = []
+        fb_m = fm.get(q) or qcfg.get("fallback_model") or qcfg.get("default_model")
+        if fb_m and (q, fb_m) not in tried:
+            cand.append((q, fb_m))
+        def_m = qcfg.get("default_model")
+        if def_m and (q, def_m) not in tried and (q, def_m) not in cand:
+            cand.append((q, def_m))
+        for pm_m in (qcfg.get("pool") or []):
+            if (q, pm_m) not in tried and (q, pm_m) not in cand:
+                cand.append((q, pm_m))
+        if cand:
+            fb_groups.append(cand)
+
+    fb_res = _route_groups(spec, prompt, fb_groups, max_tokens=max_tokens, role=role)
+    if fb_res.get("ok"):
+        failed_desc = "; ".join(f"{pm['label']}: {pm.get('error') or 'error'}" for pm in panel_meta)
+        body = strip_echoed_header(fb_res.get("text") or "", prompt)
+        fb_res["text"] = (
+            f"[Panel fallback: tüm panel üyeleri yanıt veremedi ({failed_desc}); "
+            f"yedek model {fb_res['provider']}/{fb_res['model']} kullanıldı.]\n\n{body}"
+        )
+        fb_res["panel"] = panel_meta
+        fb_res["panel_fallback"] = True
+        fb_res["route"] = panel_route + (fb_res.get("route") or [])
+        return fb_res
+    return {"ok": False, "error": "all providers failed",
+            "route": panel_route + (fb_res.get("route") or []), "panel": panel_meta}
+
+
+def _route(spec, prompt, max_tokens=None, model=None, no_fallback=False, role=None):
+    """Route one job: parallel panel (if defined and no model override), else primary model,
+    same-provider siblings (pool), then other providers.
+
+    Returns the chat() result plus "route": candidates tried/skipped before the winner
+    (each {"provider", "model", "error"}). max_tokens=None sizes the answer per candidate."""
+    if spec.get("panel") and not model:
+        return _run_panel(spec, prompt, max_tokens=max_tokens, no_fallback=no_fallback, role=role)
+    prov = spec.get("provider") or (spec["panel"][0]["provider"] if spec.get("panel") else None)
+    pcfg = PROVIDERS.get(prov) or {}
+    prim = model or spec.get("model") or pcfg.get("default_model")
+    fm = spec.get("fallback_models") or {}
+    same = [(prov, prim)]
+    if not model:
+        same_fb = fm.get(prov)
+        if same_fb and same_fb != prim:
+            same.append((prov, same_fb))
+        pool = spec.get("pool") or pcfg.get("pool") or []
+        same += [(prov, m) for m in pool if m != prim and m != same_fb]
+    groups = [same]
+    if not no_fallback:
+        fb_order = spec.get("fallback_order") or FALLBACK_ORDER
+        for q in fb_order:
+            if q == prov:
+                continue
+            qcfg = PROVIDERS[q]
+            fb_m = fm.get(q) or qcfg.get("fallback_model") or qcfg["default_model"]
+            grp = [(q, fb_m)]
+            if is_paid_model(q, fb_m):
+                free_def = qcfg.get("default_model")
+                if free_def and free_def != fb_m:
+                    grp.append((q, free_def))
+            groups.append(grp)
+    return _route_groups(spec, prompt, groups, max_tokens=max_tokens, role=role)
 
 
 def chat_with_fallback(providers, prompt, **kw):
@@ -1068,8 +1621,38 @@ def chat_with_fallback(providers, prompt, **kw):
     return {"ok": False, "error": "all providers failed", "tried": tried}
 
 
+def openrouter_credits(timeout=15):
+    """Fetch OpenRouter credit balance via GET /api/v1/credits -> {total_credits, total_usage, remaining_usd} or None."""
+    key = api_key("openrouter")
+    if not key:
+        return None
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/credits",
+        headers={"Authorization": f"Bearer {key}", "User-Agent": UA, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = json.loads(r.read().decode())
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if not isinstance(data, dict):
+            return None
+        tc, tu = data.get("total_credits"), data.get("total_usage")
+        if tc is None or tu is None:
+            return None
+        tc, tu = float(tc), float(tu)
+        return {
+            "total_credits": round(tc, 6),
+            "total_usage": round(tu, 6),
+            "remaining_usd": round(tc - tu, 6),
+        }
+    except Exception:
+        return None
+
+
 def key_info(provider):
     """Fetch live data if the provider has its own quota endpoint."""
+    if provider not in PROVIDERS or PROVIDERS[provider].get("cli"):
+        return {"ok": False, "error": "this provider does not offer a quota endpoint"}
     key = api_key(provider)
     if not key:
         return {"ok": False, "error": "missing key"}
@@ -1085,10 +1668,37 @@ def key_info(provider):
 
 
 def list_models(provider, free_only=False):
+    cfg = PROVIDERS.get(provider)
+    if not cfg:
+        return {"ok": False, "error": f"unknown provider: {provider}"}
+    if cfg.get("cli"):
+        exe = cli_path(cfg)
+        if not exe:
+            return {"ok": False, "error": f"cli not found ({cfg['cli']})"}
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"ai-workers-{cfg['cli']}-") as workdir:
+                r = subprocess.run([exe, "models"], cwd=workdir, stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=30)
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if r.returncode != 0:
+            err = ((r.stderr or "").strip() or (r.stdout or "").strip())[:300]
+            return {"ok": False, "error": err or f"exit code {r.returncode}"}
+        ids = []
+        for raw in _ANSI_RE.sub("", r.stdout or "").splitlines():
+            parts = raw.strip().split()
+            if not parts:
+                continue
+            tok = parts[0]
+            if ("-" in tok or "/" in tok) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", tok):
+                ids.append(tok)
+        ids = sorted(set(ids))
+        return {"ok": True, "provider": provider, "count": len(ids), "models": ids}
     key = api_key(provider)
     if not key:
         return {"ok": False, "error": "missing key"}
-    url = PROVIDERS[provider]["models_url"]
+    url = cfg["models_url"]
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {key}", "User-Agent": UA,
                       "Accept": "application/json"})

@@ -37,7 +37,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "role": {"type": "string", "description": "researcher | summarizer | coder | reviewer | translator | classifier | extractor"},
+                "role": {"type": "string", "description": "researcher | summarizer | coder | reviewer | translator | classifier | extractor | consultant"},
                 "task": {"type": "string", "description": "Instruction, including the output format."},
                 "input": {"type": "string", "description": "Short inline data; use files for file content."},
                 "files": {"type": "array", "items": {"type": "string"},
@@ -69,7 +69,7 @@ TOOLS = [
                 "files": {"type": "array", "items": {"type": "string"},
                           "description": "Absolute paths/dirs/globs; one job per file (large files chunked unless whole_files)."},
                 "chunk_chars": {"type": "integer", "description": "Chunk size; default fits the provider budget."},
-                "whole_files": {"type": "boolean", "description": "Never chunk files (default for summarizer, researcher, reviewer)."},
+                "whole_files": {"type": "boolean", "description": "Never chunk files (default for summarizer, researcher, reviewer, consultant)."},
                 "concurrency": {"type": "integer", "description": "Parallel requests (default 6, max 12)."},
                 "max_tokens": {"type": "integer", "description": "Answer budget; default auto-sized per role (leave unset)."},
                 "no_cache": {"type": "boolean", "description": "Skip the 7-day result cache."},
@@ -96,7 +96,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "provider": {"type": "string", "enum": ["gemini", "groq", "openrouter"]},
+                "provider": {"type": "string", "enum": list(P.PROVIDERS)},
                 "prompt": {"type": "string"},
                 "system": {"type": "string"},
                 "model": {"type": "string"},
@@ -112,7 +112,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "provider": {"type": "string", "enum": ["gemini", "groq", "openrouter"]},
+                "provider": {"type": "string", "enum": list(P.PROVIDERS)},
                 "free_only": {"type": "boolean", "description": "Only meaningful for openrouter: filters models ending with ':free'."},
             },
             "required": ["provider"],
@@ -180,7 +180,7 @@ def t_org_status(_a):
     have = P.available_providers()
     lines = ["# ai-workers organization status", "", "## Providers"]
     for name, cfg in P.PROVIDERS.items():
-        mark = "READY" if name in have else "NO KEY"
+        mark = "READY" if name in have else ("CLI NOT FOUND" if cfg.get("cli") else "NO KEY")
         lines.append(f"- {name}: {mark} (default: {cfg['default_model']}, light: {cfg['light_model']})")
         for pm in cfg.get("pool") or []:
             c = P._cooling(name, pm)
@@ -191,6 +191,16 @@ def t_org_status(_a):
                   "  GEMINI_API_KEY=...", "  GROQ_API_KEY=...", "  OPENROUTER_API_KEY=..."]
     lines += ["", "## Roles"]
     for name, spec in roles.items():
+        if spec.get("panel"):
+            parts = []
+            for mem in spec["panel"]:
+                mp = mem["provider"]
+                mm = mem.get("model") or (P.PROVIDERS.get(mp) or {}).get("default_model")
+                cool = P._cooling(mp, mm)
+                suffix = f" [{cool}]" if cool else ("" if mp in have else " [not ready]")
+                parts.append(f"{mp}/{mm}{suffix}")
+            lines.append(f"- {name}: panel (parallel) [{', '.join(parts)}]")
+            continue
         ready = "" if spec["provider"] in have else "  [provider not ready -> fallback will be used]"
         cool = P._cooling(spec["provider"], spec["model"])
         cool = f" [{cool}]" if cool else ""
@@ -233,7 +243,15 @@ def t_delegate(a):
         return _failed_text("WORKER FAILED", res) + S.format_skipped(skipped)
     if res.get("warning"):
         return f"WARNING: {res['warning']}"
-    head = f"[{role} -> {res['provider']}/{_short(res['model'])}{' cached' if res.get('cached') else ''}"
+    if res.get("panel") and not res.get("panel_fallback"):
+        pm_bits = []
+        for pm in res["panel"]:
+            st = "ok" if pm.get("ok") else "failed"
+            cost = f" ${pm['cost_usd']:.4f}" if pm.get("cost_usd") else ""
+            pm_bits.append(f"{pm.get('label') or pm.get('model')}: {st} {pm.get('seconds', 0):.1f}s{cost}")
+        head = f"[{role} -> panel ({'; '.join(pm_bits)}){' cached' if res.get('cached') else ''}"
+    else:
+        head = f"[{role} -> {res['provider']}/{_short(res['model'])}{' cached' if res.get('cached') else ''}"
     if nfiles:
         head += f", {nfiles} files {len(prompt) // 1000}K chars"
     head += "]"
@@ -255,9 +273,14 @@ _TRUNC_NOTE = "\n\n[TRUNCATED at max_tokens \u2014 incomplete; raise max_tokens]
 
 
 def _job_result(job, res):
+    extra = {}
+    if res.get("cost_usd"):
+        extra["cost_usd"] = res["cost_usd"]
+    if res.get("panel"):
+        extra["panel"] = res["panel"]
     job.set(status="ok" if res.get("ok") else "error", provider=res.get("provider"),
             model=res.get("model"), error=None if res.get("ok") else res.get("error"),
-            fallback=bool(res.get("route")) or None)
+            fallback=bool(res.get("route")) or None, **extra)
 
 
 def _short(model):
@@ -306,9 +329,11 @@ _PACK_INSTR = ("Apply the task above to EACH numbered item independently. Reply 
 _NONE_SUFFIX = "\n\nIf the input contains nothing relevant to this task, reply with exactly NONE."
 
 
-def _pack_eligible(jobs, pack, drop_none=False):
+def _pack_eligible(jobs, pack, drop_none=False, roles=None):
     """Packing needs one shared role+task, no per-item model and plain-text inputs."""
     if pack is False or not jobs:
+        return False
+    if roles and any((roles.get(j["role"]) or {}).get("panel") for j in jobs):
         return False
     if len({(j["role"], j["task"]) for j in jobs}) != 1 or any(j["model"] for j in jobs):
         return False
@@ -421,10 +446,12 @@ def t_fanout(a):
     if a.get("files"):
         if default_role not in roles or not default_task:
             return "ERROR: shared 'role' (valid) and 'task' are required with files."
-        budget = P.input_budget(roles[default_role]["provider"],
-                                max_tok or roles[default_role].get("min_tokens", 1024),
+        role_spec = roles[default_role]
+        role_prov = role_spec.get("provider") or (role_spec["panel"][0]["provider"] if role_spec.get("panel") else "groq")
+        budget = P.input_budget(role_prov,
+                                max_tok or role_spec.get("min_tokens", 1024),
                                 cls=P.script_class(default_task)) - len(default_task) \
-            - len(roles[default_role].get("system") or "") - 500
+            - len(role_spec.get("system") or "") - 500
         whole = a.get("whole_files", roles[default_role].get("whole_files", False))
         if whole:
             # no chunking: fit into the provider with the largest budget (fallback falls there)
@@ -510,7 +537,7 @@ def t_fanout(a):
     packed_n = packed_m = 0
     done = {}
     with ThreadPoolExecutor(max_workers=conc) as ex:
-        if _pack_eligible(jobs, a.get("pack"), drop_none):
+        if _pack_eligible(jobs, a.get("pack"), drop_none, roles):
             packs = _make_packs(jobs)
             for pack, got in [f.result() for f in [
                     ex.submit(T.bound(run_pack), (n, len(packs), p)) for n, p in enumerate(packs, 1)]]:

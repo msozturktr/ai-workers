@@ -1,7 +1,7 @@
 /* Synthwave theme: outrun neon HUD (Stitch designs, wired to live data). */
 (() => {
 'use strict';
-const { t, n, esc, kfmt, dfmt, nowS } = AW;
+const { t, tp, n, esc, kfmt, dfmt, nowS, usd } = AW;
 const S = AW.state;
 const U = s => AW.upper(s);
 let root;
@@ -28,6 +28,8 @@ const I = {
 
 const dotFor = st => ({ ok: 'bg-mint', running: 'bg-sec led-pulse', error: 'bg-pri-c sh-pri', abandoned: 'bg-pri-c sh-pri', partial: 'bg-orange sh-orange', warning: 'bg-orange sh-orange', skipped: 'bg-out' }[st] || 'bg-out');
 const stColor = st => ({ ok: 'c-mint', running: 'c-sec', error: 'c-pri-c', abandoned: 'c-pri-c', partial: 'c-orange', warning: 'c-orange' }[st] || 'c-out');
+const provColor = p => ({ groq: 'c-pri', gemini: 'c-ter', openrouter: 'c-orange', antigravity: 'c-mint' }[p] || 'c-sec');
+const provSq = p => ({ groq: 'bg-pri-c sh-pri', gemini: 'bg-ter', openrouter: 'bg-orange sh-orange', antigravity: 'bg-mint sh-mint' }[p] || 'bg-sec');
 const fmtTplus = s => { const m = Math.floor(s / 60), x = s - m * 60; return `${String(m).padStart(2, '0')}:${x.toFixed(1).padStart(4, '0')}`; };
 
 function leds(pct, hot) {
@@ -75,29 +77,146 @@ function meterRowHTML(m, sub) {
       <div class="r"><span class="t-lbl-md ${colCls}" style="font-weight:600">${n(m.remaining)} / ${n(m.limit)}</span><span class="t-lbl-sm c-var" style="display:block">${esc(unitLbl)}</span></div></div>
     <div class="bot">${leds(m.pct, hot)}${badge}</div></div>`;
   return `<div class="meter-row${hot ? ' hot' : ''}"><div class="top"><div>
-      <div class="name"><span class="sq ${hot ? 'bg-pri-c sh-pri' : m.kind === 'provider' ? 'bg-sec sh-sec' : 'bg-ter'}"></span><span class="t-h-sm ${hot ? 'c-pri' : 'c-on'}" style="font-weight:700">${esc(name)}</span></div>
+      <div class="name"><span class="sq ${hot ? 'bg-pri-c sh-pri' : m.kind === 'provider' ? provSq(m.provider) : 'bg-ter'}"></span><span class="t-h-sm ${hot ? 'c-pri' : 'c-on'}" style="font-weight:700">${esc(name)}</span>${m.kind === 'provider' ? authChip(m.auth) : ''}</div>
       <span class="t-lbl-sm c-var" style="display:block;margin-top:2px">${esc(desc)}</span></div>
       <div class="r"><span class="t-lbl-md ${colCls}" style="font-weight:600">${n(m.remaining)} / ${n(m.limit)}</span><span class="t-lbl-sm c-var" style="display:block">${esc(unitLbl)}</span></div></div>
     <div class="bot">${leds(m.pct, hot)}${badge}</div></div>`;
 }
 
+function authChip(auth) {
+  return auth === 'cli'
+    ? `<span class="chip-b mn">${esc(U(t('badge_cli')))}</span>`
+    : `<span class="chip-b dim">${esc(U(t('badge_key')))}</span>`;
+}
+
+function agBarHTML(b) {
+  const st = AW.statusOf(b.pct), hot = b.pct !== null && b.pct <= 20;
+  const badge = b.pct === null ? `<span class="badge-st none">${esc(st.label)}</span>`
+    : `<span class="badge-st ${st.key}">${esc(st.key === 'good' ? `${st.label} ${Math.round(b.pct)}%` : `${Math.round(b.pct)}%`)}</span>`;
+  const resetTxt = b.resets ? t('reset_cap', { t: b.resets }) : '';
+  return `<div class="meter-row sub${hot ? ' hot' : ''}"><div class="top"><div><span class="t-code c-on" style="font-weight:600">↳ ${esc(b.label)}</span>
+      <span class="t-lbl-sm c-var" style="display:block" title="${esc(b.resetsAbs || '')}">${esc([b.used !== null ? t('pct_used', { p: b.used }) : null, resetTxt].filter(Boolean).join(' · ') || '—')}</span></div>
+      <div class="r"><span class="t-lbl-md ${hot ? 'c-pri' : 'c-mint'}" style="font-weight:700">${b.pct === null ? '—' : esc(t('pct_left', { p: Math.round(b.pct) }))}</span></div></div>
+    <div class="bot">${leds(b.pct, hot)}${badge}</div></div>`;
+}
+
+function fallbackChainHTML(chain) {
+  if (!chain || !chain.length) return '';
+  return `<div class="sw-fb"><span class="t-lbl-sm c-out up" style="margin-right:4px">${esc(U(t('fallback_order')))}:</span>`
+    + chain.map(x => `<span class="sw-fb-step${x.ready ? '' : ' off'}"><span class="sq ${provSq(x.provider)}"></span><span class="${x.ready ? provColor(x.provider) : 'c-out'}">${esc(x.provider)}</span></span>`)
+      .join('<span class="t-lbl-sm c-out">→</span>')
+    + '</div>';
+}
+
 function workersHTML(m) {
-  let html = '';
+  let html = fallbackChainHTML(m.fallbackOrder);
   for (const x of m.meters) {
+    if (x.kind === 'antigravity') {
+      html += `<div class="grp-box ag-box"><div class="grp-hdr"><div class="l"><span class="sq bg-mint sh-mint"></span>
+        <span class="t-h-sm c-mint" style="font-weight:700">${esc(x.provider)}</span>${authChip('cli')}</div>
+        <span class="t-lbl-sm c-var">${esc([t('ag_sub'), x.available ? t('req_today', { n: x.requests }) : t('cli_not_found')].join(' · '))}</span></div>`
+        + (x.ok && x.bars.length ? x.bars.map(agBarHTML).join('')
+          : !x.available ? `<div class="note-strip"><span style="width:14px;height:14px;display:inline-flex">${I.warn}</span>${esc(t('ag_unavailable'))}</div>`
+          : `<div class="note-strip pk"><span style="width:14px;height:14px;display:inline-flex">${I.warn}</span>${esc(x.error ? t('ag_error', { e: x.error }) : t('ag_no_data'))}</div>`)
+        + '</div>';
+      continue;
+    }
     if (x.kind === 'group') {
       html += `<div class="grp-box"><div class="grp-hdr"><div class="l"><span class="sq bg-ter" style="box-shadow:0 0 6px #ae71ff"></span>
-        <span class="t-h-sm c-ter" style="font-weight:700">${esc(x.provider)}${x.tier ? ` (${esc(x.tier)})` : ''}</span></div>
+        <span class="t-h-sm c-ter" style="font-weight:700">${esc(x.provider)}${x.tier ? ` (${esc(x.tier)})` : ''}</span>${authChip(x.auth)}</div>
         <span class="t-lbl-sm c-var">${esc([x.source, t('req_today', { n: x.requests }), t('models_n', { n: x.models })].join(' · '))}</span></div>
         ${x.children.map(c => meterRowHTML(c, true)).join('')}</div>`;
     } else if (x.kind === 'model') continue;
     else if (x.kind === 'provider' || x.kind === 'window') html += meterRowHTML(x, false);
-    else if (x.kind === 'nokey') html += `<div class="meter-row"><div class="top"><div class="name"><span class="sq bg-out"></span><span class="t-h-sm c-on">${esc(x.provider)}</span></div>
+    else if (x.kind === 'nokey') html += `<div class="meter-row"><div class="top"><div class="name"><span class="sq bg-out"></span><span class="t-h-sm c-on">${esc(x.provider)}</span>${authChip(x.auth)}</div>
       <span class="badge-st none">${esc(t('no_key'))}</span></div></div>`;
-    else html += `<div class="meter-row"><div class="top"><div><div class="name"><span class="sq bg-ter"></span><span class="t-h-sm c-on" style="font-weight:700">${esc(x.provider)}</span></div>
+    else html += `<div class="meter-row"><div class="top"><div><div class="name"><span class="sq ${provSq(x.provider)}"></span><span class="t-h-sm c-on" style="font-weight:700">${esc(x.provider)}</span>${authChip(x.auth)}</div>
       <span class="t-lbl-sm c-var">${esc(x.source)}</span></div><div class="r"><span class="t-lbl-md c-sec">${esc(t('requests_n', { n: n(x.requests) }))}</span>
       <span class="t-lbl-sm c-var" style="display:block">${esc(t('limit_undefined'))}</span></div></div></div>`;
   }
   return html;
+}
+
+function paidPanelHTML(m) {
+  const p = m && m.paid;
+  if (!p) return '';
+  const stCls = p.level === 'cap' ? 'critical' : p.level === 'warn' ? 'warning' : 'good';
+  const stTxt = p.level === 'cap' ? t('paid_cap') : p.level === 'warn' ? t('paid_warn') : t('paid_ok');
+  const fillCol = p.dayLevel === 'cap' ? 'var(--primary-c)' : p.dayLevel === 'warn' ? 'var(--orange)' : 'var(--secondary)';
+  const glowCol = p.dayLevel === 'cap' ? '#ff4e7b' : p.dayLevel === 'warn' ? '#ff9e00' : '#6ff2ff';
+  const mCls = p.monthLevel === 'cap' ? 'c-pri' : p.monthLevel === 'warn' ? 'c-orange' : 'c-on';
+  const models = p.topModels.length
+    ? p.topModels.map(x => `<span class="sw-paid-chip" title="${esc(x.model)}"><span>${esc(x.short)}</span><b class="c-sec">${esc(usd(x.usd))}</b></span>`).join('')
+    : `<span class="t-lbl-sm c-out">${esc(t('paid_no_spend'))}</span>`;
+  return `<div class="sw-panel panel-cyber sw-paid${p.level === 'cap' ? ' box-pink' : ''}">
+    <div class="sw-panel-hdr">
+      <div class="l"><span class="sq ${p.level === 'cap' ? 'bg-pri-c sh-pri' : p.level === 'warn' ? 'bg-orange sh-orange' : 'bg-sec sh-sec'}"></span>
+        <h2 class="t-h-sm c-on" style="margin:0;font-weight:700;letter-spacing:.08em">${esc(U(t('sw_paid_hdr')))}</h2></div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="t-lbl-sm c-var">${esc(U(tp('paid_calls', p.callsToday)))}</span>
+        <span class="badge-st ${stCls}">${esc(U(stTxt))}</span></div>
+    </div>
+    <div class="sw-paid-grid">
+      <div class="sw-paid-bar-wrap">
+        <div class="sw-paid-row"><span class="t-lbl-sm c-var up">${esc(U(t('paid_today')))}</span>
+          <span class="t-lbl-md ${p.dayLevel === 'cap' ? 'c-pri neon-pink' : p.dayLevel === 'warn' ? 'c-orange' : 'c-sec'}" style="font-weight:700">${esc(usd(p.today))} / ${esc(usd(p.capDay))} <span class="c-out">(${p.dayPct.toFixed(0)}%)</span></span></div>
+        <div class="sw-paid-track"><i style="width:${p.dayPct.toFixed(1)}%;background:${fillCol};box-shadow:0 0 10px ${glowCol}"></i></div>
+      </div>
+      <div class="sw-paid-stat"><span class="t-lbl-sm c-out up">${esc(U(t('paid_month')))}</span>
+        <span class="t-lbl-lg ${mCls}">${esc(usd(p.month))} <span class="t-lbl-sm c-out">/ ${esc(usd(p.capMonth))}</span></span></div>
+      ${p.balance !== null ? `<div class="sw-paid-stat"><span class="t-lbl-sm c-out up">${esc(U(t('paid_balance')))}</span>
+        <span class="t-lbl-lg c-mint">${esc(usd(p.balance))}</span></div>` : ''}
+    </div>
+    <div class="sw-paid-models"><span class="t-lbl-sm c-out up">${esc(U(t('paid_top_models')))}:</span>${models}</div>
+  </div>`;
+}
+
+function rolesPanelHTML(m) {
+  const roles = m.roles || [];
+  return `<div class="sw-panel panel-cyber">
+    <div class="sw-panel-hdr"><div class="l"><span class="c-ter">${I.tree}</span><h2 class="t-h-sm c-on" style="margin:0;font-weight:700;letter-spacing:.08em">${esc(U(t('sw_roles_hdr')))}</h2></div>
+      <span class="chip-b">${esc(U(t('roles_n', { n: roles.length })))}</span></div>
+    <div class="sw-roles">${roles.map(r => {
+      if (r.panel && r.panel.length) {
+        return `<div class="sw-role ag">
+          <div class="top"><span class="t-lbl-md c-on" style="font-weight:700">${esc(r.name)}</span>
+            <span class="chip-b mn">${esc(U(t('badge_parallel')))}</span></div>
+          <div class="sw-panel-mems">${r.panel.map(pm => `<div class="sw-pm" title="${esc((pm.provider || '') + '/' + (pm.model || ''))}">
+            <span class="t-lbl-sm ${provColor(pm.provider)}" style="display:inline-flex;align-items:center;gap:4px;font-weight:700;flex:none"><span class="sq ${provSq(pm.provider)}"></span>${esc(pm.provider)}</span>
+            <span class="mdl">${esc(pm.model || pm.label || '—')}</span></div>`).join('')}</div>
+          ${r.fallback_order ? `<span class="t-lbl-sm c-out">↳ ${esc(t('role_fallback', { r: r.fallback_order.join(' → ') }))}</span>` : ''}
+        </div>`;
+      }
+      return `<div class="sw-role${r.provider === 'antigravity' ? ' ag' : ''}">
+        <div class="top"><span class="t-lbl-md c-on" style="font-weight:700">${esc(r.name)}</span>
+          <span class="t-lbl-sm ${provColor(r.provider)}" style="display:inline-flex;align-items:center;gap:4px;font-weight:700"><span class="sq ${provSq(r.provider)}"></span>${esc(r.provider)}</span></div>
+        <div class="mdl" title="${esc(r.model || '')}">${esc(r.model || '—')}</div>
+        ${r.fallback_order ? `<span class="t-lbl-sm c-out">↳ ${esc(t('role_fallback', { r: r.fallback_order.join(' → ') }))}</span>` : ''}
+      </div>`;
+    }).join('')}</div></div>`;
+}
+
+function codeTasksPanelHTML() {
+  const list = S.codeTasks || [];
+  const body = !list.length
+    ? `<div class="sw-ct-empty">${esc(t('ct_empty'))}</div>`
+    : `<div class="sw-ct-list"><div class="sw-ct-row head"><div>${esc(U(t('ct_col_project')))}</div><div>${esc(U(t('ct_col_agent')))}</div>
+        <div class="r">${esc(U(t('ct_col_dur')))}</div><div>${esc(U(t('ct_col_status')))}</div><div class="r">${esc(U(t('ct_col_diff')))}</div></div>`
+      + list.map(r => {
+        const st = AW.ctStatus(r.status);
+        const diff = AW.diffSummary(r.diff_stat, r.new_files);
+        const tsSec = AW.isoToSec(r.ts);
+        return `<div class="sw-ct-row">
+          <div title="${esc(r.project_dir || r.project || '')}"><span class="c-on" style="font-weight:600">${esc(r.project || '—')}</span>${tsSec ? `<span class="t-lbl-sm c-out" style="display:block">${esc(AW.ago(tsSec))}</span>` : ''}</div>
+          <div title="${esc((r.backend || '') + ' / ' + (r.model || ''))}"><span class="${r.backend === 'agy' ? 'c-mint' : 'c-sec'}" style="font-weight:700">${esc(r.backend || '—')}</span><span class="c-var"> / ${esc(r.model || '—')}</span></div>
+          <div class="r c-sec">${r.duration_s ? esc(dfmt(r.duration_s)) : '—'}</div>
+          <div><span class="pill ${esc(st.cls)}">${esc(U(st.label))}</span></div>
+          <div class="r c-var" title="${esc(diff.full || '')}">${esc(diff.short || '—')}</div>
+        </div>`;
+      }).join('') + '</div>';
+  return `<div class="sw-panel panel-cyber">
+    <div class="sw-panel-hdr"><div class="l"><span class="c-mint">${I.terminal}</span><h2 class="t-h-sm c-on" style="margin:0;font-weight:700;letter-spacing:.08em">${esc(U(t('sw_code_tasks_hdr')))}</h2></div>
+      <span class="chip-b mn">${esc(U(AW.tp('ct_runs_n', list.length)))}</span></div>${body}</div>`;
 }
 
 function overviewHTML() {
@@ -133,6 +252,7 @@ function overviewHTML() {
       <div class="t-lbl-md c-var" style="display:flex;align-items:center;gap:8px"><span class="dot d6 bg-out"></span><span>${esc(U(t('sw_hud_sync')))}</span>
         <span class="c-sec neon-cyan" style="font-weight:600">${esc(t('as_of', { t: new Date(m.generated * 1000).toLocaleTimeString(AW.locale()) }))}</span></div></div>
     ${S.showTable ? `<div class="sw-panel panel-cyber">${tableHTML(m)}</div>` : ''}
+    ${paidPanelHTML(m)}
     <div class="sw-split">
       <div class="sw-panel panel-cyber">
         <div class="sw-panel-hdr"><div class="l"><span class="c-sec">${I.hub}</span><h2 class="t-h-sm c-on" style="margin:0;font-weight:700;letter-spacing:.08em">${esc(U(t('h_workers')))}</h2></div>
@@ -159,6 +279,7 @@ function overviewHTML() {
           <span class="c-ter" style="background:var(--cont);padding:2px 8px;border-radius:4px;border:1px solid var(--outline-var)">${esc(c.age !== undefined && c.age !== null ? t('live_ago', { n: Math.round(c.age / 60) }).replace(/^.*· /, '') : t('sw_cache2'))}</span></div>
       </div>
     </div>
+    <div class="sw-split-2">${rolesPanelHTML(m)}${codeTasksPanelHTML()}</div>
     <footer class="sw-foot panel-cyber"><div class="t-lbl-sm c-var" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <span class="c-sec" style="font-weight:700">ai-workers &gt;_</span><span>${esc(t('sw_footer'))}</span></div>
       <div style="display:flex;align-items:center;gap:8px" class="t-lbl-sm"><span class="dot d6 bg-sec"></span><span class="c-sec" style="font-weight:600">SYNTHWAVE HUD</span></div></footer>
@@ -166,14 +287,16 @@ function overviewHTML() {
 }
 
 function tableHTML(m) {
+  const ag = m.antigravity;
   const rows = m.workers.map(w => {
     const rq = (w.quota && w.quota.requests) || {};
-    return `<tr><td>${esc(w.provider)}</td><td>${esc(w.ready ? t('ready') : t('no_key'))}</td><td>${n(w.today_requests)}</td><td>${n(w.today_tokens_in)}</td>
+    const stTxt = w.ready ? t('ready') : (w.auth === 'cli' || w.provider === 'antigravity') ? t('cli_not_found') : t('no_key');
+    return `<tr><td>${esc(w.provider)}</td><td>${esc(stTxt)}</td><td>${n(w.today_requests)}</td><td>${n(w.today_tokens_in)}</td>
       <td>${n(w.today_tokens_out)}</td><td>${n(rq.remaining)}</td><td>${n(rq.limit)}</td><td>${esc(AW.bx(w.source))}</td></tr>` + (w.models || []).map(md => {
       const dq = (md.quota || {}).day_requests || {};
       return `<tr><td>&nbsp;&nbsp;↳ ${esc(md.model)}</td><td>${esc(t('local_counter'))}</td><td>${n(md.requests_today)}</td><td colspan="2">${n(md.tokens_today)}</td><td>${n(dq.remaining)}</td><td>${n(dq.limit)}</td><td>${esc(t('daily_requests'))}</td></tr>`;
     }).join('');
-  }).join('');
+  }).join('') + (ag && ag.ok ? ag.bars.map(b => `<tr><td>Antigravity · ${esc(b.label)}</td><td>${esc(t('badge_cli'))}</td><td>—</td><td>—</td><td>—</td><td>${b.pct === null ? '—' : b.pct + '%'}</td><td>100%</td><td>agy usage</td></tr>`).join('') : '');
   return `<table class="sw-table"><thead><tr><th>${t('th_provider')}</th><th>${t('th_status')}</th><th>${t('th_requests')}</th><th>${t('th_in')}</th>
     <th>${t('th_out')}</th><th>${t('th_remaining')}</th><th>${t('th_limit')}</th><th>${t('th_source')}</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
@@ -202,7 +325,7 @@ function feedItem(c) {
       <span class="title t-body-md ${bad ? 'c-pri' : 'c-on'}">${esc(c.title || '')}</span></div><span class="t-lbl-sm c-out">${AW.tfmt(c.ts)}</span></div>
     <div class="l2 t-lbl-sm c-var"><span class="${sel ? 'c-sec' : 'c-on'}" style="font-weight:500">${esc(AW.who(c))}${c.project ? ' · ' + esc(c.project) : ''}</span>
       ${c.jobs ? `<span>·</span><span class="${stColor(c.status)}">${esc(t('jobs_x', { d: c.jobs_done, t: c.jobs }))}</span>` : ''}
-      ${pv ? `<span>·</span><span class="${pv.startsWith('gemini') ? 'c-ter' : pv.startsWith('groq') ? 'c-pri' : 'c-out'}">${esc(pv)}</span>` : ''}
+      ${pv ? `<span>·</span><span class="${pv.startsWith('antigravity') ? 'c-mint' : pv.startsWith('gemini') ? 'c-ter' : pv.startsWith('groq') ? 'c-pri' : pv.startsWith('openrouter') ? 'c-orange' : 'c-out'}">${esc(pv)}</span>` : ''}
       ${c.tokens.in || c.tokens.out ? `<span>·</span><span>${kfmt(c.tokens.in)} → ${kfmt(c.tokens.out)} ${t('tok')}</span>` : ''}
       <span class="dur ${bad ? 'c-pri-c' : c.status === 'running' ? 'c-sec' : 'c-sec-fixed'}">${c.status === 'running' ? `<span data-since="${c.ts}">${dfmt(nowS() - c.ts)}</span>` : esc(dfmt(c.dur))}${c.failed_attempts ? ` [${c.failed_attempts}×]` : ''}</span></div></div>`;
 }
@@ -380,7 +503,7 @@ function render(what) {
   if (what === 'all' || what === 'tab' || !app || app.dataset.page !== S.tab) { root.innerHTML = shellHTML(); return; }
   $('.sw-top').outerHTML = topHTML();
   if (S.tab === 'overview') {
-    if (what === 'usage' || what === 'calls' || what === 'live') {
+    if (what === 'usage' || what === 'calls' || what === 'live' || what === 'code_tasks') {
       const sc = $('[data-role="scroll"]'), y = sc.scrollTop;
       sc.innerHTML = overviewHTML();
       sc.scrollTop = y;

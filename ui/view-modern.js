@@ -1,7 +1,7 @@
 /* Modern theme: clean light/dark dashboard. */
 (() => {
 'use strict';
-const { t, tp, n, esc, kfmt, dfmt, nowS } = AW;
+const { t, tp, n, esc, kfmt, dfmt, nowS, usd } = AW;
 const S = AW.state;
 let root;
 const $ = s => root.querySelector(s);
@@ -35,8 +35,14 @@ function shell() {
             <div><div class="hero-num" data-role="hero">—</div><div class="hero-lab" data-role="hero-lab"></div></div>
             <div class="kpis" data-role="kpis"></div>
           </div>
+          <h2 data-t="h_paid" data-role="paid-hdr" hidden></h2>
+          <div class="card paid-card" data-role="paid" hidden></div>
           <h2 data-t="h_workers"></h2>
           <div class="card" data-role="workers"></div>
+          <h2 data-t="h_roles"></h2>
+          <div class="card" data-role="roles"></div>
+          <h2 data-t="h_code_tasks"></h2>
+          <div class="card" data-role="codetasks"></div>
           <h2 data-t="h_claude"></h2>
           <div class="card" data-role="claude"></div>
           <div data-role="tablewrap" hidden><h2 data-t="table_view"></h2><div class="card scroll"><table data-role="table"></table></div></div>
@@ -63,17 +69,113 @@ function shell() {
 }
 
 /* ---------------------------------------------------------------- overview */
-function meterRow(name, sub, remaining, limit, pct, reset, source) {
+function meterRow(name, sub, remaining, limit, pct, reset, source, badgeHtml = '', resetTitle = '') {
   const st = AW.statusOf(pct), col = COLORS[st.key];
   return `<div class="row">
-    <div class="row-name">${esc(name)}<small>${esc(sub || '')}</small></div>
+    <div class="row-name">${esc(name)}${badgeHtml}<small>${esc(sub || '')}</small></div>
     <div class="meter">
       <div class="track"><div class="fill" style="width:${pct ?? 0}%;background:${col}"></div></div>
-      <div class="meter-cap"><span>${esc(source || '')}</span><span>${reset ? esc(t('reset_cap', { t: reset })) : ''}</span></div>
+      <div class="meter-cap"><span>${esc(source || '')}</span><span${resetTitle ? ` title="${esc(resetTitle)}"` : ''}>${reset ? esc(t('reset_cap', { t: reset })) : ''}</span></div>
     </div>
     <div class="status"><span class="dot" style="background:${col}"></span>${remaining === undefined ? `<b>${esc(t('pct_left', { p: pct === null ? '—' : pct.toFixed(0) }))}</b>` : `<b>${n(remaining)}</b> / ${n(limit)}`}
       <div style="color:var(--muted);font-size:11.5px">${ICONS[st.key]} ${esc(st.label)}${pct !== null && remaining !== undefined ? ' · ' + pct.toFixed(0) + '%' : ''}</div></div>
   </div>`;
+}
+
+function authBadge(auth) {
+  return auth === 'cli'
+    ? `<span class="auth-badge cli">${esc(t('badge_cli'))}</span>`
+    : `<span class="auth-badge">${esc(t('badge_key'))}</span>`;
+}
+
+function fallbackChainHTML(chain) {
+  if (!chain || !chain.length) return '';
+  return `<div class="fb-bar"><span class="fb-label">${esc(t('fallback_order'))}</span>`
+    + chain.map(x => `<span class="fb-step${x.ready ? '' : ' off'}"><span class="pdot ${esc(x.provider)}"></span>${esc(x.provider)}</span>`)
+      .join('<span class="fb-arrow">→</span>')
+    + '</div>';
+}
+
+function renderPaid(m) {
+  const hdr = $('[data-role="paid-hdr"]'), el = $('[data-role="paid"]');
+  if (!el || !hdr) return;
+  const p = m && m.paid;
+  hdr.hidden = !p;
+  el.hidden = !p;
+  if (!p) return;
+  const col = p.dayLevel === 'cap' ? 'var(--critical)' : p.dayLevel === 'warn' ? 'var(--warning)' : 'var(--fill)';
+  const mCol = p.monthLevel === 'cap' ? 'var(--critical)' : p.monthLevel === 'warn' ? 'var(--warning)' : '';
+  const stTxt = p.level === 'cap' ? t('paid_cap') : p.level === 'warn' ? t('paid_warn') : t('paid_ok');
+  const stCls = p.level === 'cap' ? 'cap' : p.level === 'warn' ? 'warn' : 'ok';
+  const models = p.topModels.length
+    ? p.topModels.map(x => `<span class="paid-chip" title="${esc(x.model)}">${esc(x.short)} <b>${esc(usd(x.usd))}</b></span>`).join('')
+    : `<span class="sub">${esc(t('paid_no_spend'))}</span>`;
+  el.innerHTML = `
+    <div class="paid-top">
+      <div class="paid-main">
+        <div class="paid-label"><span>${esc(t('paid_today'))}</span>
+          <span class="paid-val"><b>${esc(usd(p.today))}</b> / ${esc(usd(p.capDay))}</span>
+          <span class="paid-pill ${stCls}">${esc(stTxt)}</span></div>
+        <div class="track"><div class="fill" style="width:${p.dayPct.toFixed(1)}%;background:${col}"></div></div>
+        <div class="meter-cap"><span>${esc(tp('paid_calls', p.callsToday))}</span><span>${p.dayPct.toFixed(0)}%</span></div>
+      </div>
+      <div class="paid-stats">
+        <div><div class="paid-sv" style="${mCol ? 'color:' + mCol : ''}">${esc(usd(p.month))} <small>/ ${esc(usd(p.capMonth))}</small></div>
+          <div class="kpi-l">${esc(t('paid_month'))}</div></div>
+        ${p.balance !== null ? `<div><div class="paid-sv">${esc(usd(p.balance))}</div><div class="kpi-l">${esc(t('paid_balance'))}</div></div>` : ''}
+      </div>
+    </div>
+    <div class="paid-models"><span class="paid-mlbl">${esc(t('paid_top_models'))}</span>${models}</div>`;
+}
+
+function renderRoles(m) {
+  const el = $('[data-role="roles"]');
+  if (!el || !m) return;
+  el.innerHTML = `<div class="roles-grid">${(m.roles || []).map(r => {
+    if (r.panel && r.panel.length) {
+      return `<div class="role-item panel-role">
+        <div class="role-top"><span class="role-name">${esc(r.name)}</span>
+          <span class="parallel-badge">${esc(t('badge_parallel'))}</span></div>
+        <div class="role-panel">${r.panel.map(pm => `<div class="role-pm" title="${esc((pm.provider || '') + '/' + (pm.model || ''))}">
+          <span class="prov-pill ${esc(pm.provider)}"><span class="pdot ${esc(pm.provider)}"></span>${esc(pm.provider)}</span>
+          <span class="role-model">${esc(pm.model || pm.label || '—')}</span></div>`).join('')}</div>
+        ${r.fallback_order ? `<div class="role-fb">↳ ${esc(t('role_fallback', { r: r.fallback_order.join(' → ') }))}</div>` : ''}
+      </div>`;
+    }
+    return `<div class="role-item">
+      <div class="role-top"><span class="role-name">${esc(r.name)}</span>
+        <span class="prov-pill ${esc(r.provider)}"><span class="pdot ${esc(r.provider)}"></span>${esc(r.provider)}</span></div>
+      <div class="role-model" title="${esc(r.model || '')}">${esc(r.model || '—')}</div>
+      ${r.fallback_order ? `<div class="role-fb">↳ ${esc(t('role_fallback', { r: r.fallback_order.join(' → ') }))}</div>` : ''}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function renderCodeTasks() {
+  const el = $('[data-role="codetasks"]');
+  if (!el) return;
+  const list = S.codeTasks || [];
+  if (!list.length) {
+    el.innerHTML = `<div class="ct-empty">${esc(t('ct_empty'))}</div>`;
+    return;
+  }
+  const head = `<div class="ct-row head"><span>${esc(t('ct_col_project'))}</span><span>${esc(t('ct_col_agent'))}</span>
+    <span class="ct-dur">${esc(t('ct_col_dur'))}</span><span>${esc(t('ct_col_status'))}</span><span class="ct-diff">${esc(t('ct_col_diff'))}</span></div>`;
+  const rows = list.map(r => {
+    const st = AW.ctStatus(r.status);
+    const diff = AW.diffSummary(r.diff_stat, r.new_files);
+    const tsSec = AW.isoToSec(r.ts);
+    const when = tsSec ? AW.ago(tsSec) : '';
+    const whenTitle = tsSec ? new Date(tsSec * 1000).toLocaleString(AW.locale()) : (r.ts || '');
+    return `<div class="ct-row">
+      <div class="ct-proj" title="${esc(r.project_dir || r.project || '')}">${esc(r.project || '—')}<small title="${esc(whenTitle)}">${esc(when)}</small></div>
+      <div class="ct-agent" title="${esc((r.backend || '') + ' / ' + (r.model || ''))}"><b class="${r.backend === 'agy' ? 'agy' : ''}">${esc(r.backend || '—')}</b> / ${esc(r.model || '—')}</div>
+      <div class="ct-dur">${r.duration_s ? esc(dfmt(r.duration_s)) : '—'}</div>
+      <div><span class="ct-badge ${esc(st.cls)}">${esc(st.label)}</span></div>
+      <div class="ct-diff" title="${esc(diff.full || '')}">${esc(diff.short || '—')}</div>
+    </div>`;
+  }).join('');
+  el.innerHTML = `<div class="ct-list">${head}${rows}</div>`;
 }
 
 function renderUsage() {
@@ -84,11 +186,27 @@ function renderUsage() {
   $('[data-role="asof"]').textContent = S.usageError ? t('error_prefix', { e: S.usageError })
     : t('as_of', { t: new Date(m.generated * 1000).toLocaleTimeString(AW.locale()) });
 
-  let rows = '';
+  let rows = fallbackChainHTML(m.fallbackOrder);
   for (const x of m.meters) {
-    if (x.kind === 'nokey') rows += `<div class="row"><div class="row-name">${esc(x.provider)}<small>${t('no_key')}</small></div>
+    if (x.kind === 'antigravity') {
+      const statusText = !x.available ? t('cli_not_found') : x.ok ? t('req_today', { n: x.requests }) : t('s_error');
+      rows += `<div class="row"><div class="row-name"><span class="pdot antigravity" style="margin-right:5px"></span>${esc(x.provider)}${authBadge('cli')}<small>${esc(t('ag_sub'))}</small></div>
+        <div class="meter"><div class="meter-cap"><span>agy usage</span><span>${esc(statusText)}</span></div></div>
+        <div class="status" style="color:${!x.available ? 'var(--muted)' : x.ok ? 'var(--p-antigravity)' : 'var(--critical)'};font-size:11.5px">${esc(!x.available ? t('unconfigured') : x.ok ? t('ready') : t('s_error'))}</div></div>`;
+      if (x.ok && x.bars.length) {
+        for (const b of x.bars) {
+          rows += meterRow('↳ ' + b.label, b.used !== null ? t('pct_used', { p: b.used }) : '', undefined, undefined, b.pct, b.resets, 'agy usage', '', b.resetsAbs);
+        }
+      } else if (!x.available) {
+        rows += `<div class="note">${esc(t('ag_unavailable'))}</div>`;
+      } else {
+        rows += `<div class="warnbox">⚠ ${esc(x.error ? t('ag_error', { e: x.error }) : t('ag_no_data'))}</div>`;
+      }
+      continue;
+    }
+    if (x.kind === 'nokey') rows += `<div class="row"><div class="row-name"><span class="pdot ${esc(x.provider)}" style="margin-right:5px"></span>${esc(x.provider)}${authBadge(x.auth)}<small>${t('no_key')}</small></div>
       <div class="meter"><div class="meter-cap"><span>${t('unconfigured')}</span></div></div><div class="status" style="color:var(--muted)">—</div></div>`;
-    else if (x.kind === 'group') rows += `<div class="row"><div class="row-name">${esc(x.provider)}<small>${esc(x.tier || t('per_model_limit'))}</small></div>
+    else if (x.kind === 'group') rows += `<div class="row"><div class="row-name"><span class="pdot ${esc(x.provider)}" style="margin-right:5px"></span>${esc(x.provider)}${authBadge(x.auth)}<small>${esc(x.tier || t('per_model_limit'))}</small></div>
       <div class="meter"><div class="meter-cap"><span>${esc(x.source)}</span><span>${t('req_today', { n: x.requests })}</span></div></div>
       <div class="status" style="color:var(--muted);font-size:11.5px">${t('models_n', { n: x.models })}</div></div>`;
     else if (x.kind === 'model') {
@@ -96,14 +214,16 @@ function renderUsage() {
                    x.minTok ? t('min_tok', { u: n(x.minTok.used), l: n(x.minTok.limit) }) : null,
                    x.free ? t('free_left', { r: n(x.free.remaining), l: n(x.free.limit) }) : null].filter(Boolean).join(' · ');
       rows += meterRow('↳ ' + x.short, t('req_today', { n: x.requests }), x.remaining, x.limit, x.pct, x.reset, cap);
-    } else if (x.kind === 'provider') rows += meterRow(x.name, t('req_today', { n: x.requests }), x.remaining, x.limit, x.pct, x.reset, x.source);
+    } else if (x.kind === 'provider') rows += meterRow(x.name, t('req_today', { n: x.requests }), x.remaining, x.limit, x.pct, x.reset, x.source, authBadge(x.auth));
     else if (x.kind === 'window') rows += meterRow('', x.unit === 'tok_min' ? (x.name.includes('·') ? `${x.name.split('·').pop().trim()} · ${t('token_window')}` : t('token_window')) : t('per_min_requests'), x.remaining, x.limit, x.pct, x.reset, x.source);
-    else if (x.kind === 'unlimited') rows += `<div class="row"><div class="row-name">${esc(x.provider)}<small>${t('req_today', { n: x.requests })}</small></div>
+    else if (x.kind === 'unlimited') rows += `<div class="row"><div class="row-name"><span class="pdot ${esc(x.provider)}" style="margin-right:5px"></span>${esc(x.provider)}${authBadge(x.auth)}<small>${t('req_today', { n: x.requests })}</small></div>
       <div class="meter"><div class="meter-cap"><span>${esc(x.source)}</span></div></div>
       <div class="status"><b>${t('requests_n', { n: n(x.requests) })}</b><div style="color:var(--muted);font-size:11.5px">○ ${t('limit_undefined')}</div></div></div>`;
   }
   if (m.notes.length) rows += `<div class="warnbox">${m.notes.map(x => '⚠ ' + esc(x)).join('<br>')}</div>`;
   $('[data-role="workers"]').innerHTML = rows;
+  renderPaid(m);
+  renderRoles(m);
 
   const tg = m.tightest;
   $('[data-role="hero"]').textContent = tg ? tg.pct.toFixed(0) + '%' : '—';
@@ -139,9 +259,11 @@ function renderUsage() {
   $('[data-role="claude"]').innerHTML = ch;
 
   if (S.showTable) {
+    const ag = m.antigravity;
     const rowsT = m.workers.map(w => {
       const rq = (w.quota && w.quota.requests) || {};
-      let tr = `<tr><td>${esc(w.provider)}</td><td>${w.ready ? t('ready') : t('no_key')}</td><td>${n(w.today_requests)}</td>
+      const stTxt = w.ready ? t('ready') : (w.auth === 'cli' || w.provider === 'antigravity') ? t('cli_not_found') : t('no_key');
+      let tr = `<tr><td>${esc(w.provider)}</td><td>${esc(stTxt)}</td><td>${n(w.today_requests)}</td>
         <td>${n(w.today_tokens_in)}</td><td>${n(w.today_tokens_out)}</td><td>${n(rq.remaining)}</td><td>${n(rq.limit)}</td><td>${esc(AW.bx(w.source))}</td></tr>`;
       for (const md of (w.models || [])) {
         const dq = (md.quota || {}).day_requests || {};
@@ -149,7 +271,10 @@ function renderUsage() {
           <td colspan="2">${n(md.tokens_today)} ${t('tok')}</td><td>${n(dq.remaining)}</td><td>${n(dq.limit)}</td><td>${t('daily_requests')}</td></tr>`;
       }
       return tr;
-    }).join('') + c.limits.map(L => `<tr><td>Claude · ${esc(L.label)}</td><td>${t('live')}</td><td>—</td><td>—</td><td>—</td>
+    }).join('')
+      + (ag && ag.ok ? ag.bars.map(b => `<tr><td>Antigravity · ${esc(b.label)}</td><td>${esc(t('badge_cli'))}</td><td>—</td><td>—</td><td>—</td>
+        <td>${b.pct === null ? '—' : b.pct + '%'}</td><td>100%</td><td>agy usage</td></tr>`).join('') : '')
+      + c.limits.map(L => `<tr><td>Claude · ${esc(L.label)}</td><td>${t('live')}</td><td>—</td><td>—</td><td>—</td>
       <td>${L.pct}%</td><td>100%</td><td>claude -p /usage</td></tr>`).join('');
     $('[data-role="table"]').innerHTML = `<thead><tr><th>${t('th_provider')}</th><th>${t('th_status')}</th><th>${t('th_requests')}</th>
       <th>${t('th_in')}</th><th>${t('th_out')}</th><th>${t('th_remaining')}</th><th>${t('th_limit')}</th><th>${t('th_source')}</th></tr></thead><tbody>${rowsT}</tbody>`;
@@ -228,7 +353,7 @@ function flowHTML(d) {
   const st = AW.stations(d);
   const provs = st.length ? arrow + '<div class="fstack">' + st.map(g => {
     const parts = [g.ok && t('ok_n', { n: g.ok }), g.error && t('failed_n', { n: g.error }), g.skipped && t('skipped_n', { n: g.skipped }), g.running && t('running_n', { n: g.running })].filter(Boolean);
-    return `<div class="fnode ${g.status === 'running' ? '' : g.status}">${esc(g.provider)}<small>${esc(g.model || '')} · ${parts.join(', ')}${g.tin ? ` · ${kfmt(g.tin)}→${kfmt(g.tout)} ${t('tok')}` : ''}</small></div>`;
+    return `<div class="fnode ${g.status === 'running' ? '' : g.status}"><span class="pdot ${esc(g.provider)}" style="margin-right:5px"></span>${esc(g.provider)}<small>${esc(g.model || '')} · ${parts.join(', ')}${g.tin ? ` · ${kfmt(g.tin)}→${kfmt(g.tout)} ${t('tok')}` : ''}</small></div>`;
   }).join('') + '</div>' : '';
   const back = d.status === 'running' ? `<div class="fnode">${t('in_progress')}<small>${t('result_pending')}</small></div>`
     : `<div class="fnode ${d.status === 'ok' ? 'ok' : ['error', 'abandoned'].includes(d.status) ? 'error' : ''}">${esc(t('result_to', { w: AW.who(sess) }))}<small>${d.result ? t('chars_n', { n: n(d.result.size) }) : esc(AW.stLabel(d.status))}</small></div>`;
@@ -378,8 +503,9 @@ AW.views.modern = {
   unmount() { root = null; },
   update(what) {
     if (!root) return;
-    if (what === 'all') { renderStatic(); renderUsage(); renderCalls(); renderDetail(); $('[data-role="search"]').value = S.filters.q; }
+    if (what === 'all') { renderStatic(); renderUsage(); renderCodeTasks(); renderCalls(); renderDetail(); $('[data-role="search"]').value = S.filters.q; }
     else if (what === 'usage') renderUsage();
+    else if (what === 'code_tasks') renderCodeTasks();
     else if (what === 'calls') renderCalls();
     else if (what === 'detail') renderDetail();
     else if (what === 'tab') renderTab();

@@ -3,6 +3,7 @@ import json, os, subprocess, sys, textwrap, threading, time, unittest, urllib.er
 from concurrent.futures import ThreadPoolExecutor
 
 import activity as A
+import providers as P
 
 
 def events():
@@ -184,7 +185,7 @@ class ServerIntegrationTest(unittest.TestCase):
         self.assertEqual((s["tool"], s["status"], s["jobs"]), ("delegate", "error", 1))
         d = r.detail(s["id"])
         atts = d["children"][0]["children"]
-        self.assertEqual([a["status"] for a in atts], ["skipped"] * 3)
+        self.assertEqual([a["status"] for a in atts], ["skipped"] * len(P.FALLBACK_ORDER))  # every provider, none usable
         self.assertEqual(d["children"][0]["notes"][0]["name"], "fallback")
         self.assertIn("WORKER FAILED", d["result"]["text"])
 

@@ -1,5 +1,5 @@
 """Remaining usage calculation. Uses the best available resource for each provider."""
-import glob, json, os, re, subprocess, threading, time
+import glob, json, os, re, shutil, subprocess, tempfile, threading, time
 import providers as P
 
 CLAUDE_DIR = os.path.expanduser("~/.claude")
@@ -44,6 +44,76 @@ def parse_claude_usage(text):
         plan = "api"
     return {"limits": limits, "spans": spans, "plan": plan,
             "raw_lines": [l for l in (x.strip() for x in t.splitlines()) if l][:14]}
+
+
+AGY_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+
+
+def parse_antigravity_usage(text):
+    """Parse tab-separated `agy usage` output into structured limit entries."""
+    t = ANSI.sub("", text or "")
+    limits = []
+    for raw in t.splitlines():
+        line = raw.strip()
+        if not line or "\t" not in line:
+            continue
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) < 3:
+            continue
+        m = AGY_PCT_RE.search(parts[2])
+        if not m:
+            continue
+        val = float(m.group(1))
+        rem = int(val) if val.is_integer() else val
+        resets = parts[3] if len(parts) >= 4 and parts[3] else None
+        limits.append({
+            "group": parts[0],
+            "window": parts[1],
+            "label": f"{parts[0]} - {parts[1]}",
+            "remaining_pct": rem,
+            "used_pct": max(0, 100 - rem),
+            "resets": resets,
+        })
+    return {
+        "limits": limits,
+        "raw_lines": [l for l in (x.strip() for x in t.splitlines()) if l][:20],
+    }
+
+
+def antigravity_usage(timeout=30):
+    """Fetch Antigravity quota lines via `agy usage`. Never raises if agy is missing."""
+    exe = shutil.which("agy")
+    if not exe:
+        return {"ts": int(time.time()), "ok": False, "available": False,
+                "error": "agy CLI not found", "limits": []}
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-workers-agy-") as workdir:
+            r = subprocess.run(
+                [exe, "usage"], cwd=workdir, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout,
+            )
+        out = r.stdout or ""
+        parsed = parse_antigravity_usage(out)
+        if not parsed["limits"] and r.stderr:
+            parsed = parse_antigravity_usage(out + "\n" + (r.stderr or ""))
+        ok = r.returncode == 0 and bool(parsed["limits"])
+        data = {"ts": int(time.time()), "ok": ok, "available": True, **parsed}
+        if not ok:
+            err_text = ((r.stderr or "").strip() or out.strip())
+            data["error"] = err_text[:300] or (
+                f"exit code {r.returncode}" if r.returncode else "output empty"
+            )
+        return data
+    except FileNotFoundError:
+        return {"ts": int(time.time()), "ok": False, "available": False,
+                "error": "agy CLI not found", "limits": []}
+    except subprocess.TimeoutExpired:
+        return {"ts": int(time.time()), "ok": False, "available": True,
+                "error": f"timeout ({timeout}s)", "limits": []}
+    except Exception as e:
+        return {"ts": int(time.time()), "ok": False, "available": True,
+                "error": f"{type(e).__name__}: {e}", "limits": []}
 
 
 def _num(v):
@@ -224,7 +294,10 @@ def efficiency(rows):
     jobs = len(rows)
     hits = [r for r in rows if r.get("cached")]
     real = [r for r in rows if not r.get("cached")]
-    free = sum(1 for r in real if r.get("provider") in ("groq", "openrouter"))
+    free = sum(1 for r in real
+               if r.get("provider") == "groq"
+               or (r.get("provider") == "openrouter"
+                   and not P.is_paid_model("openrouter", r.get("model"))))
     gem = sum(1 for r in real if r.get("provider") == "gemini")
     saved = sum((r.get("saved_in") or 0) + (r.get("saved_out") or 0) for r in hits)
     return {"jobs": jobs, "free": free, "gemini": gem, "cache_hits": len(hits),
@@ -252,7 +325,8 @@ def workers_usage():
         mine = [r for r in rows_today if r["provider"] == prov]
         rec = {
             "provider": prov,
-            "ready": bool(P.api_key(prov)),
+            "ready": P.is_available(prov),
+            "auth": "cli" if (P.PROVIDERS.get(prov) or {}).get("cli") else "key",
             "today_requests": len(mine),
             "today_failed": sum(1 for r in mine if not r.get("ok")),
             "today_tokens_in": sum(r.get("in") or 0 for r in mine),
@@ -335,6 +409,9 @@ def workers_usage():
                 else:
                     rec["note"] = ("Limit not defined: config.json -> "
                                    "limits.gemini.models")
+
+        elif prov == "antigravity":
+            rec["source"] = "agy CLI (local counter; see Antigravity section)"
         out.append(rec)
     return out
 
@@ -413,16 +490,48 @@ def claude_usage():
     }
 
 
+def _roles_summary():
+    return [
+        {
+            "name": name,
+            "provider": spec.get("provider"),
+            "model": spec.get("model"),
+            "fallback_order": list(spec["fallback_order"]) if spec.get("fallback_order") else None,
+            "panel": [dict(m) for m in spec["panel"]] if spec.get("panel") else None,
+        }
+        for name, spec in P.load_roles().items()
+    ]
+
+
+def paid_usage():
+    """Paid OpenRouter spend vs daily/monthly caps, plus account balance when available."""
+    sp = P.paid_spend()
+    bal = P.openrouter_credits()
+    if bal is not None:
+        sp["balance_usd"] = bal["remaining_usd"]
+        sp["account_credits"] = bal
+    return sp
+
+
 def snapshot():
-    return {"generated_at": int(time.time()), "workers": workers_usage(),
-            "claude": claude_usage(), "efficiency": efficiency(_ledger(_local_day_start()))}
+    return {
+        "generated_at": int(time.time()),
+        "workers": workers_usage(),
+        "paid": paid_usage(),
+        "antigravity": antigravity_usage(),
+        "claude": claude_usage(),
+        "efficiency": efficiency(_ledger(_local_day_start())),
+        "fallback_order": list(P.FALLBACK_ORDER),
+        "roles": _roles_summary(),
+    }
 
 
 def format_report(snap):
     out = ["# Remaining usage", "", "## Worker models"]
     for w in snap["workers"]:
         if not w["ready"]:
-            out.append(f"- {w['provider']}: no key")
+            reason = "cli not found" if (P.PROVIDERS.get(w["provider"]) or {}).get("cli") else "no key"
+            out.append(f"- {w['provider']}: {reason}")
             continue
         if w.get("models") and w.get("per_model_limits"):
             out.append(f"- {w['provider']} ({w.get('tier') or 'per-model limit'}): "
@@ -484,6 +593,36 @@ def format_report(snap):
                 f"{e['cache_hits']} cache hits ({_fmt_tok(e['tokens_saved'])} tokens saved)"
                 + (f"; {_fmt_tok(e['think_tokens'])} thinking tokens billed"
                    if e.get("think_tokens") else "")]
+    pd = snap.get("paid")
+    if pd:
+        bits = [
+            f"today {P._fmt_usd(pd.get('today_usd', 0))} / {P._fmt_usd(pd.get('cap_today_usd', 0))}",
+            f"month {P._fmt_usd(pd.get('month_usd', 0))} / {P._fmt_usd(pd.get('cap_month_usd', 0))}",
+        ]
+        if pd.get("balance_usd") is not None:
+            bits.append(f"balance {P._fmt_usd(pd['balance_usd'])}")
+        if pd.get("calls_today"):
+            bits.append(f"{pd['calls_today']} calls today")
+        out += ["", "## Paid spend", "- " + " | ".join(bits)]
+        top = pd.get("by_model_today") or {}
+        if top:
+            out.append("- models today: " + ", ".join(
+                f"{m}: {P._fmt_usd(u)}" for m, u in list(top.items())[:5]))
+    ag = snap.get("antigravity")
+    if ag is not None:
+        out += ["", "## Antigravity (agy usage)"]
+        if ag.get("ok") and ag.get("limits"):
+            for L in ag["limits"]:
+                out.append(
+                    f"- {L['group']} | {L['window']}: REMAINING {L['remaining_pct']}%"
+                    + (f", resets {L['resets']}" if L.get("resets") else "")
+                )
+        elif not ag.get("available", True):
+            out.append("- agy CLI not found")
+        elif ag.get("error"):
+            out.append(f"- could not fetch agy usage: {ag['error']}")
+        else:
+            out.append("- no usage lines reported")
     c = snap["claude"]
     live = c.get("live") or {}
     out += ["", "## Claude (live subscription limits)"]
